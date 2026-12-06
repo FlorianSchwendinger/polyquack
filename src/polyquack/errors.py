@@ -59,11 +59,17 @@ class ConnectionClosedError(InterfaceError):
     """A closed connection or cursor was used."""
 
 
+# Start of the message of polyquack's foreign key checks (`tables`), as DuckDB words its own.
+FOREIGN_KEY_VIOLATION = "Violates foreign key constraint"
+
+
 def map_duckdb_error(exc: duckdb.Error) -> DatabaseError:
     """Return the DB-API error class that matches a DuckDB exception."""
     message = str(exc)
     if isinstance(exc, duckdb.ConstraintException):
         return IntegrityError(message)
+    if isinstance(exc, duckdb.InvalidInputException) and FOREIGN_KEY_VIOLATION in message:
+        return IntegrityError(message)  # polyquack's foreign key checks (`tables`)
     if isinstance(
         exc, (duckdb.ConversionException, duckdb.OutOfRangeException, duckdb.TypeMismatchException)
     ):

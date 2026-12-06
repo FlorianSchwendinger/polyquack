@@ -1,5 +1,6 @@
 """Translate SQL from a source dialect into DuckDB with sqlglot."""
 
+import functools
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -8,7 +9,7 @@ from enum import StrEnum
 from typing import Final
 
 import sqlglot
-from sqlglot import exp
+from sqlglot import exp, transforms
 from sqlglot.dialects.dialect import Dialects
 from sqlglot.errors import ErrorLevel, SqlglotError
 from sqlglot.optimizer.annotate_types import annotate_types
@@ -16,7 +17,7 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from polyquack import db2, names, oracle_format
+from polyquack import catalog_views, db2, names, oracle_format, oracle_hierarchy, tables
 from polyquack.dialects import BIND_POSITION, MySQLPlaceholders, OracleBinds, TSQLOutput
 from polyquack.errors import TranslationError, UnsupportedDialectError
 
@@ -67,7 +68,7 @@ class TranslatedStatement:
             (which reports a row count), None for anything else (SHOW, DESCRIBE, PRAGMA,
             DDL, ...): `Connection` then decides from DuckDB's result columns.
         is_dml: Whether the statement is INSERT, UPDATE, DELETE or MERGE.
-        is_ddl: Whether the statement is CREATE, ALTER or DROP (the catalog changes).
+        is_ddl: Whether the statement changes the catalog (CREATE, ALTER, DROP, COMMENT).
         insert_table: The table an INSERT writes to (for the identity value it generates).
         column_names: The result's column names as the dialect's driver reports them, with
             `names.STAR` for a `*`; None to keep DuckDB's names.
@@ -117,6 +118,7 @@ def translate(
     sql: str,
     dialect: str,
     schema: Mapping[str, Mapping[str, str]] | None = None,
+    catalog: tables.Catalog | None = None,
 ) -> list[TranslatedStatement]:
     """
     Return the DuckDB statements for `sql` written in `dialect`.
@@ -126,6 +128,8 @@ def translate(
         dialect: Source dialect name.
         schema: Optional table -> column -> declared type mapping. It types T-SQL `+` and
             integer `/` operands, and traces Oracle and MySQL result columns.
+        catalog: Foreign keys and other table settings (`tables`), primary keys and column
+            order, for the statements that carry the settings out.
 
     Raises:
         TranslationError: If sqlglot cannot parse or translate the SQL.
@@ -147,50 +151,88 @@ def translate(
         if control is not None:
             statements.append(TranslatedStatement(sql="", control=control))
             continue
+        if dialect == "tsql":
+            expression = _tsql_if(expression)
         column_names = names.column_names(expression, source, sql, dialect)
         if dialect in _FOLDING_DIALECTS and isinstance(expression, (exp.Create, exp.Alter)):
             # Store names as the database folds them, so that `*` reports them so too.
             expression = normalize_identifiers(expression, dialect=read)
+        if dialect == "oracle":
+            # Oracle `a.x = b.y(+)` outer joins as LEFT JOIN.
+            expression = transforms.eliminate_join_marks(expression)
+            for select in list(expression.find_all(exp.Select)):
+                oracle_hierarchy.connect_by(select)
+        _recursive_ctes(expression)
         if dialect == "db2":
             expression = db2.data_change(expression)
         _apply_dialect_semantics(expression, dialect, read, schema)
+        catalog_views.replace_catalog_views(expression, dialect)
         _sequence_calls(expression, dialect)
-        comments = _identity_columns(expression) + _declared_type_columns(expression, dialect)
+        after = _identity_columns(expression)
+        expression, table_after = tables.table_ddl(expression, catalog or tables.Catalog(), dialect)
+        after += table_after + _declared_type_columns(expression, dialect)
+        before = tables.before_statements(expression, catalog or tables.Catalog())
         output_types = None
         if dialect in ("oracle", "mysql"):
             output_types = _output_types(expression, read, schema)
-        if dialect in STATEMENT_TIME_DIALECTS:
-            _statement_time(expression, dialect)
-        positional: exp.Expr | None = None
-        occurrence_names: tuple[str, ...] = ()
-        if dialect == "oracle":
-            positional, occurrence_names = _by_occurrence(expression)
-        try:
-            text = expression.sql(TARGET_DIALECT, unsupported_level=ErrorLevel.RAISE)
-            positional_sql = (
-                positional.sql(TARGET_DIALECT, unsupported_level=ErrorLevel.RAISE)
-                if positional is not None
-                else None
-            )
-        except SqlglotError as exc:
-            raise TranslationError(f"Cannot translate {dialect} SQL to DuckDB: {exc}") from exc
+        statements.extend(_finished(statement, dialect) for statement in before)
         statements.append(
-            TranslatedStatement(
-                sql=text,
-                binds=_bind_names_in(expression),
+            _finished(
+                expression,
+                dialect,
                 output_types=output_types,
-                positional_sql=positional_sql,
-                occurrences=len(occurrence_names),
-                occurrence_names=occurrence_names,
-                returns_rows=_returns_rows(expression),
-                is_dml=isinstance(expression, _DML),
-                is_ddl=isinstance(expression, (exp.Create, exp.Alter, exp.Drop)),
                 insert_table=_insert_table(expression),
                 column_names=column_names,
             )
         )
-        statements.extend(TranslatedStatement(sql=comment) for comment in comments)
+        # Column and table comments, indexes and identity sequences change the catalog.
+        statements.extend(TranslatedStatement(sql=text, is_ddl=True) for text in after)
     return statements
+
+
+def _finished(
+    expression: exp.Expr,
+    dialect: str,
+    *,
+    output_types: tuple[str | None, ...] | None = None,
+    insert_table: str | None = None,
+    column_names: tuple[str, ...] | None = None,
+) -> TranslatedStatement:
+    """
+    Generate the DuckDB SQL of a rewritten statement.
+
+    Raises:
+        TranslationError: If sqlglot cannot write it for DuckDB.
+
+    """
+    if dialect in STATEMENT_TIME_DIALECTS:
+        _statement_time(expression, dialect)
+    positional: exp.Expr | None = None
+    occurrence_names: tuple[str, ...] = ()
+    if dialect == "oracle":
+        positional, occurrence_names = _by_occurrence(expression)
+    try:
+        text = expression.sql(TARGET_DIALECT, unsupported_level=ErrorLevel.RAISE)
+        positional_sql = (
+            positional.sql(TARGET_DIALECT, unsupported_level=ErrorLevel.RAISE)
+            if positional is not None
+            else None
+        )
+    except SqlglotError as exc:
+        raise TranslationError(f"Cannot translate {dialect} SQL to DuckDB: {exc}") from exc
+    return TranslatedStatement(
+        sql=text,
+        binds=_bind_names_in(expression),
+        output_types=output_types,
+        positional_sql=positional_sql,
+        occurrences=len(occurrence_names),
+        occurrence_names=occurrence_names,
+        returns_rows=_returns_rows(expression),
+        is_dml=isinstance(expression, _DML),
+        is_ddl=isinstance(expression, (exp.Create, exp.Alter, exp.Drop, exp.Comment)),
+        insert_table=insert_table,
+        column_names=column_names,
+    )
 
 
 def _by_occurrence(expression: exp.Expr) -> tuple[exp.Expr | None, tuple[str, ...]]:
@@ -252,6 +294,9 @@ def _apply_dialect_semantics(
     - T-SQL LEN ignores trailing spaces; T-SQL and DB2 AVG of integers is an integer.
     - Oracle CONCAT treats NULL as ''; GREATEST/LEAST return NULL for any NULL argument.
     """
+    _with_ties(expression)
+    if dialect in _DATE_LITERALS:
+        _date_literals(expression, read, schema, _DATE_LITERALS[dialect])
     if dialect == "oracle":
         _drop_dummy_table(expression, "dual", "")
         # Oracle treats '' as NULL, and || ignores NULL operands (NULL only if both are NULL).
@@ -284,6 +329,15 @@ def _apply_dialect_semantics(
         _oracle_dates(expression, read, schema)
         _oracle_types(expression)
     if dialect == "tsql":
+        _tsql_names(expression)
+        for extract in list(expression.find_all(exp.Extract)):
+            if _is_string_literal(extract.expression):  # DATEPART(year, '2026-01-31')
+                extract.set("expression", exp.Cast(this=extract.expression, to=_TIMESTAMP.copy()))
+            if extract.name.upper() == "DAYOFWEEK":  # Sunday is 1 (DATEFIRST 7); DuckDB's 0
+                extract.replace(exp.Add(this=extract.copy(), expression=exp.Literal.number(1)))
+        for object_id in list(expression.find_all(exp.ObjectId)):
+            kind = object_id.args.get("expression")
+            object_id.replace(catalog_views.object_id(object_id.this, kind))
         # CONVERT(type, value) without a style is a CAST: an error for bad input, where
         # sqlglot's TRY_CAST would give NULL.
         for convert in list(expression.find_all(exp.Convert)):
@@ -329,6 +383,7 @@ def _apply_dialect_semantics(
                 text.set("this", re.sub(r"([+-])\s+(?=\d)", r"\1", str(text.this)))
     if dialect == "mysql":
         _mysql_semantics(expression)
+        _mysql_unix_time(expression)  # after `_mysql_semantics`, which maps TIMESTAMPTZ
         _mysql_decimal_results(expression, read, schema)
     if dialect in ("mysql", "tsql", "db2"):
         _date_arithmetic_keeps_date(expression, read, schema)
@@ -411,6 +466,22 @@ def _statement_time(expression: exp.Expr, dialect: str) -> None:
             replacement = exp.Anonymous(this=anonymous[node.name.upper()])
         if replacement is not None:
             node.replace(replacement)
+
+
+def _recursive_ctes(expression: exp.Expr) -> None:
+    """
+    Mark a WITH clause recursive when a CTE refers to itself.
+
+    T-SQL, Oracle and DB2 write recursive CTEs without the RECURSIVE keyword DuckDB needs.
+    """
+    for with_ in expression.find_all(exp.With):
+        if with_.args.get("recursive"):
+            continue
+        for cte in with_.expressions:
+            name = cte.alias.lower()
+            if any(t.name.lower() == name and not t.db for t in cte.this.find_all(exp.Table)):
+                with_.set("recursive", True)
+                break
 
 
 # Dialects that fold unquoted names: Oracle and DB2 to upper case, PostgreSQL to lower.
@@ -566,6 +637,247 @@ def _collations(expression: exp.Expr) -> None:
         collation = _duckdb_collation(node.args[key].name)
         if collation is not None:
             node.set(key, collation)
+
+
+_TIMESTAMP: Final = exp.DataType.build("TIMESTAMP")
+
+
+def _with_ties(expression: exp.Expr) -> None:
+    """
+    TOP n WITH TIES and FETCH FIRST n ROWS WITH TIES as QUALIFY RANK() ... <= n.
+
+    Raises:
+        TranslationError: For WITH TIES with an OFFSET, or without ORDER BY.
+
+    """
+    for select in list(expression.find_all(exp.Select)):
+        limit = select.args.get("limit")
+        if not isinstance(limit, (exp.Limit, exp.Fetch)):
+            continue
+        options = limit.args.get("limit_options")
+        if not (isinstance(options, exp.LimitOptions) and options.args.get("with_ties")):
+            continue
+        order = select.args.get("order")
+        if not isinstance(order, exp.Order) or select.args.get("offset"):
+            raise TranslationError("WITH TIES is supported with ORDER BY and without OFFSET")
+        count: exp.Expr = limit.args["count"] if isinstance(limit, exp.Fetch) else limit.expression
+        rank = exp.Window(this=exp.Anonymous(this="RANK"), order=order.copy())
+        condition: exp.Expr = exp.LTE(this=rank, expression=count.copy())
+        qualify = select.args.get("qualify")
+        if isinstance(qualify, exp.Qualify):
+            condition = exp.and_(qualify.this, condition)
+        select.set("qualify", exp.Qualify(this=condition))
+        select.set("limit", None)
+
+
+_MONTHS: Final = {
+    name: number
+    for number, name in enumerate(
+        ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1
+    )
+}
+_ORACLE_DATE: Final = re.compile(r"\s*(\d{1,2})-([A-Za-z]{3})-(\d{4}|\d{2})\s*")
+_TSQL_DATE: Final = re.compile(
+    r"\s*(\d{4})(\d{2})(\d{2})(?:[ T](\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?))?\s*"
+)
+
+
+def _oracle_date_text(text: str) -> str | None:
+    """'31-JAN-26' as Oracle's default NLS_DATE_FORMAT (DD-MON-RR) reads it, in ISO form."""
+    match = _ORACLE_DATE.fullmatch(text)
+    if match is None or match.group(2).upper() not in _MONTHS:
+        return None
+    year = int(match.group(3))
+    if len(match.group(3)) == 2:
+        year += 2000 if year < 50 else 1900  # RR (in a year ending in 00-49, as now)
+    return f"{year:04d}-{_MONTHS[match.group(2).upper()]:02d}-{int(match.group(1)):02d}"
+
+
+def _tsql_date_text(text: str) -> str | None:
+    """'20260131' (and '20260131 10:20:30'), SQL Server's unseparated form, in ISO form."""
+    match = _TSQL_DATE.fullmatch(text)
+    if match is None:
+        return None
+    date = f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
+    return f"{date} {match.group(4)}" if match.group(4) else date
+
+
+# Date strings DuckDB does not read, by dialect: the parser that rewrites them in ISO form.
+_DATE_LITERALS: Final = {"oracle": _oracle_date_text, "tsql": _tsql_date_text}
+
+
+def _date_literals(
+    expression: exp.Expr,
+    read: str | type[sqlglot.Dialect],
+    schema: Mapping[str, Mapping[str, str]] | None,
+    parse: Callable[[str], str | None],
+) -> None:
+    """
+    Rewrite date strings in the dialect's own form where they meet a date or timestamp.
+
+    In casts, comparisons with a date or timestamp, and the values INSERT and UPDATE write
+    to date and timestamp columns.
+    """
+
+    def fix(node: exp.Expr) -> None:
+        if isinstance(node, exp.Literal) and node.is_string:
+            iso = parse(str(node.this))
+            if iso is not None:
+                node.replace(exp.Literal.string(iso))
+
+    for cast in list(expression.find_all(exp.Cast)):
+        if cast.args["to"].is_type(*exp.DataType.TEMPORAL_TYPES):
+            fix(cast.this)
+    classes = (exp.EQ, exp.NEQ, exp.LT, exp.GT, exp.LTE, exp.GTE, exp.Between, exp.In)
+    for node, typed in _typed_pairs(expression, classes, read, schema):
+        operands = [node.this, *node.expressions]
+        typed_operands = [typed.this, *typed.expressions]
+        if isinstance(node, exp.Between):
+            operands, typed_operands = (
+                [node.this, node.args["low"], node.args["high"]],
+                [typed.this, typed.args["low"], typed.args["high"]],
+            )
+        elif not isinstance(node, exp.In):
+            operands = [node.this, node.expression]
+            typed_operands = [typed.this, typed.expression]
+        if any(_is_datetime(t) for t in typed_operands):
+            for operand in operands:
+                fix(operand)
+    _date_literal_writes(expression, schema or {}, fix)
+
+
+def _date_literal_writes(
+    expression: exp.Expr,
+    schema: Mapping[str, Mapping[str, str]],
+    fix: Callable[[exp.Expr], None],
+) -> None:
+    """Fix date strings that INSERT VALUES and UPDATE SET write to date columns."""
+    if not isinstance(expression, (exp.Insert, exp.Update)):
+        return
+    target = expression.this
+    table = target.this if isinstance(target, exp.Schema) else target
+    if not isinstance(table, exp.Table):
+        return
+    types = next((cols for name, cols in schema.items() if name.lower() == table.name.lower()), {})
+    dated = {
+        column.lower()
+        for column, kind in types.items()
+        if kind.upper().startswith(("DATE", "TIMESTAMP", "DATETIME"))
+    }
+    if not dated:
+        return
+    if isinstance(expression, exp.Update):
+        for assignment in expression.expressions:
+            if isinstance(assignment, exp.EQ) and assignment.this.name.lower() in dated:
+                fix(assignment.expression)
+        return
+    names = (
+        [column.name for column in target.expressions]
+        if isinstance(target, exp.Schema)
+        else list(types)
+    )
+    source = expression.expression
+    if isinstance(source, exp.Values):
+        for row in source.expressions:
+            for name, value in zip(names, list(row.expressions), strict=False):
+                if name.lower() in dated:
+                    fix(value)
+
+
+def _mysql_unix_time(expression: exp.Expr) -> None:
+    """
+    UNIX_TIMESTAMP and FROM_UNIXTIME in the session's time zone, as MySQL has them.
+
+    UNIX_TIMESTAMP(d) reads `d` as local time (DuckDB: as UTC), and FROM_UNIXTIME(n) gives
+    a local datetime without a time zone.
+    """
+    for node in list(expression.find_all(exp.Anonymous)):
+        if node.name.upper() != "UNIX_TIMESTAMP" or len(node.expressions) > 1:
+            continue
+        moment = node.expressions[0] if node.expressions else exp.CurrentTimestamp()
+        local = exp.Cast(
+            this=exp.Cast(this=moment, to=_TIMESTAMP.copy()), to=exp.DataType.build("TIMESTAMPTZ")
+        )
+        seconds = exp.Anonymous(this="epoch", expressions=[local])
+        node.replace(exp.Cast(this=seconds, to=exp.DataType.build("BIGINT")))
+    for from_unix in list(expression.find_all(exp.UnixToTime)):
+        from_unix.replace(exp.Cast(this=from_unix.copy(), to=_TIMESTAMP.copy()))
+
+
+def _tsql_if(expression: exp.Expr) -> exp.Expr:
+    """
+    Turn the IF of table scripts into DROP ... IF EXISTS or CREATE ... IF NOT EXISTS.
+
+    `IF OBJECT_ID('t') IS NOT NULL DROP TABLE t` and `IF EXISTS (...) DROP ...` drop if
+    the object exists; `IF OBJECT_ID('t') IS NULL CREATE ...` and `IF NOT EXISTS (...)
+    CREATE ...` create if it does not. The condition is taken to test that object.
+
+    Raises:
+        TranslationError: For any other IF (T-SQL control flow is not supported).
+
+    """
+    if not isinstance(expression, exp.IfBlock):
+        return expression
+    body = expression.args.get("true")
+    statements = body.expressions if isinstance(body, exp.Block) else [body]
+    condition = expression.this
+    negated = isinstance(condition, exp.Not)
+    test = condition.this if negated else condition
+    exists: bool | None = None
+    if isinstance(test, exp.Exists):
+        exists = not negated
+    elif isinstance(test, exp.Is) and isinstance(test.this, exp.ObjectId):
+        exists = negated  # OBJECT_ID(...) IS NOT NULL: it exists
+    if len(statements) == 1 and not expression.args.get("false") and exists is not None:
+        statement = statements[0]
+        if isinstance(statement, exp.Drop) and exists:
+            statement.set("exists", True)
+            return statement
+        if isinstance(statement, exp.Create) and not exists:
+            statement.set("exists", True)
+            return statement
+    raise TranslationError(
+        "T-SQL IF is supported only around one DROP (IF OBJECT_ID(...) IS NOT NULL, "
+        "IF EXISTS (...)) or one CREATE (IF OBJECT_ID(...) IS NULL, IF NOT EXISTS (...))"
+    )
+
+
+def _tsql_names(expression: exp.Expr) -> None:
+    """
+    Map SQL Server's schema and temporary-table names to DuckDB's.
+
+    `dbo` is SQL Server's default schema, so `dbo.t` and `[db].[dbo].[t]` are `t`. A table
+    named `#t` (or `##t`) is temporary: CREATE TABLE #t creates a DuckDB TEMP table. The
+    CLUSTERED / NONCLUSTERED of keys only changes storage, and VARCHAR(MAX) is VARCHAR.
+    """
+    for data_type in expression.find_all(exp.DataType):
+        if any(param.name.upper() == "MAX" for param in data_type.expressions):
+            data_type.set("expressions", [])  # VARCHAR(MAX): DuckDB text has no length
+    for table in expression.find_all(exp.Table):
+        if table.db.lower() == "dbo":
+            table.set("db", None)
+            table.set("catalog", None)
+    if isinstance(expression, exp.Create) and isinstance(expression.this, exp.Schema):
+        table = expression.this.this
+        if isinstance(table, exp.Table) and table.name.startswith("#"):
+            properties = expression.args.get("properties") or exp.Properties(expressions=[])
+            properties.append("expressions", exp.TemporaryProperty())
+            expression.set("properties", properties)
+    clustering = (exp.ClusteredColumnConstraint, exp.NonClusteredColumnConstraint)
+    markers = {kind.__name__ for kind in clustering}
+    for constraint in list(expression.find_all(exp.ColumnConstraint)):
+        if isinstance(constraint.kind, exp.Var) and constraint.kind.name in markers:
+            constraint.pop()  # `id INT PRIMARY KEY CLUSTERED`
+    for node in list(expression.find_all(*clustering)):
+        columns = [c.this if isinstance(c, exp.Ordered) else c for c in node.this]
+        parent = node.parent
+        if isinstance(parent, exp.UniqueColumnConstraint):  # UNIQUE CLUSTERED (a, b)
+            node.replace(exp.Schema(expressions=columns))
+        elif isinstance(parent, exp.Constraint):  # CONSTRAINT k PRIMARY KEY CLUSTERED (a)
+            for item in list(parent.expressions):
+                if isinstance(item, exp.PrimaryKeyColumnConstraint):
+                    item.replace(exp.PrimaryKey(expressions=columns))
+            node.pop()
 
 
 def _mysql_upserts(expression: exp.Expr) -> None:
@@ -793,7 +1105,7 @@ def _output_types(
         table.lower(): {column.lower(): kind for column, kind in columns.items()}
         for table, columns in (schema or {}).items()
     }
-    typing_schema: dict[str, object] = {t: dict(cols) for t, cols in (schema or {}).items()}
+    typing_schema = _typing_schema(schema, read)
     try:
         typed = qualify(
             expression.copy(),
@@ -1432,6 +1744,34 @@ def _is_number(node: exp.Expr) -> bool:
     return node_type is not None and node_type.this in exp.DataType.NUMERIC_TYPES
 
 
+def _typing_schema(
+    schema: Mapping[str, Mapping[str, str]] | None, read: str | type[sqlglot.Dialect]
+) -> dict[str, object]:
+    """
+    Return `schema` for sqlglot's typing, with DuckDB's type names read as DuckDB's.
+
+    Read with the source dialect, DuckDB's TIMESTAMP would be T-SQL's ROWVERSION. The
+    declared types kept in column comments (MySQL BIT(n), DB2 CHAR(n), ...) that DuckDB
+    cannot read are left to the dialect.
+    """
+    del read  # the declared types are left as text, which sqlglot reads in `read`
+    return {
+        table: {column: _duckdb_type(kind) for column, kind in columns.items()}
+        for table, columns in (schema or {}).items()
+    }
+
+
+@functools.cache
+def _duckdb_type(kind: str) -> exp.DataType | str:
+    try:
+        data_type = exp.DataType.build(kind, dialect="duckdb")
+    except SqlglotError:
+        return kind
+    if data_type.this == exp.DataType.Type.TIMESTAMPNTZ:  # how sqlglot reads DuckDB's TIMESTAMP
+        return exp.DataType.build("TIMESTAMP")
+    return data_type
+
+
 def _typed_pairs(
     expression: exp.Expr,
     node_cls: tuple[type[exp.Expr], ...],
@@ -1447,7 +1787,7 @@ def _typed_pairs(
     nodes = list(expression.find_all(*node_cls, bfs=False))
     if not nodes:
         return []
-    typing_schema: dict[str, object] = {t: dict(cols) for t, cols in (schema or {}).items()}
+    typing_schema = _typing_schema(schema, read)
     try:
         typed = qualify(
             expression.copy(),
@@ -1480,7 +1820,7 @@ def _operator_flags(
     nodes = list(expression.find_all(node_cls, bfs=False))
     if not nodes:
         return []
-    typing_schema: dict[str, object] = {t: dict(cols) for t, cols in (schema or {}).items()}
+    typing_schema = _typing_schema(schema, read)
     try:
         typed = qualify(
             expression.copy(),

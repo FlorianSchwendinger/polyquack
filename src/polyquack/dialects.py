@@ -118,8 +118,28 @@ class MySQLPlaceholders(MySQL):
     Parser = MySQLPlaceholdersParser
 
 
+def _clustered(kind: type[exp.Expr]) -> Callable[[Parser], exp.Expr]:
+    """CLUSTERED / NONCLUSTERED with or without a column list (T-SQL omits it on a column)."""
+
+    def parse(parser: Parser) -> exp.Expr:
+        if not parser._match(TokenType.L_PAREN, advance=False):
+            return exp.var(kind.__name__)  # a marker that `translate` removes
+        node: exp.Expr = parser.expression(
+            kind(this=parser._parse_wrapped_csv(parser._parse_ordered))
+        )
+        return node
+
+    return parse
+
+
 class TSQLOutputParser(_TSQLBase):  # type: ignore[misc,valid-type]
-    """T-SQL parser that also accepts `DELETE FROM t OUTPUT ... WHERE ...`."""
+    """T-SQL parser that also accepts `DELETE FROM t OUTPUT ... WHERE ...` and `KEY CLUSTERED`."""
+
+    CONSTRAINT_PARSERS = {  # noqa: RUF012 - sqlglot's Parser declares this as a plain dict
+        **_TSQLBase.CONSTRAINT_PARSERS,
+        "CLUSTERED": _clustered(exp.ClusteredColumnConstraint),
+        "NONCLUSTERED": _clustered(exp.NonClusteredColumnConstraint),
+    }
 
     def _parse_delete(self, alias_tokens: Collection[TokenType] | None = None) -> exp.Delete:
         # sqlglot reads OUTPUT before FROM or after WHERE; T-SQL puts it after the table.

@@ -6,8 +6,9 @@ from types import TracebackType
 from typing import Any, Self
 
 import duckdb
+from sqlglot import exp
 
-from polyquack import oracle_format
+from polyquack import oracle_format, tables
 from polyquack.binds import BoundValues, Params, bind_all
 from polyquack.convert import row_converter
 from polyquack.cursor import Cursor
@@ -64,11 +65,17 @@ class Connection:
         # and each table's identity sequence (None: none), forgotten after DDL.
         self._last_identity: int | None = None
         self._identity_sequences: dict[str, str | None] = {}
+        # Translations by SQL text, and the catalog they were made with (see `_translated`).
+        self._translations: dict[str, list[TranslatedStatement]] = {}
+        self._schema: dict[str, dict[str, str]] | None = None
+        self._tables: tables.Catalog | None = None
         if self._dialect in IDENTITY_DIALECTS:
             self._register_last_identity(self._conn)
         if self._dialect in STATEMENT_TIME_DIALECTS:
             self._register_statement_time(self._conn)
         self._conn.execute("BEGIN")
+        # A new session does not see the rows of global temporary tables.
+        self._clear_temporary_rows(tables.temporary_tables(self._table_catalog()))
 
     @property
     def dialect(self) -> str:
@@ -118,7 +125,7 @@ class Connection:
     def query(self, sql: str, params: Params = None) -> QueryResult:
         """Like `execute`, but also return column names and the affected-row count."""
         conn = self._open()
-        statements = translate(sql, self._dialect, self._catalog_schema())
+        statements = self._translated(sql)
         bound = bind_all(statements, params)
         outcome = QueryResult(rows=[], columns=())
         try:
@@ -134,7 +141,9 @@ class Connection:
                 if statement.is_ddl and index + 1 < len(statements):
                     # Later statements may use the tables this one changed: translate them
                     # again with the new catalog (operator types, result types).
-                    fresh = translate(sql, self._dialect, self._catalog_schema())
+                    fresh = translate(
+                        sql, self._dialect, self._catalog_schema(), self._table_catalog()
+                    )
                     if len(fresh) == len(statements):
                         rest = fresh[index + 1 :]
                         statements = statements[: index + 1] + rest
@@ -180,7 +189,7 @@ class Connection:
         rows = result.fetchall() if returns_rows else []
         rowcount = result.rowcount
         if statement.is_ddl:
-            self._identity_sequences.clear()
+            self._catalog_changed()
         lastrowid = None
         if statement.insert_table is not None and self._dialect in IDENTITY_DIALECTS:
             # After fetching: another query on `conn` would discard the rows.
@@ -203,7 +212,7 @@ class Connection:
         self._open()
         return [
             f"-- polyquack: {statement.control.value}" if statement.control else statement.sql
-            for statement in translate(sql, self._dialect, self._catalog_schema())
+            for statement in self._translated(sql)
         ]
 
     def commit(self) -> None:
@@ -222,6 +231,7 @@ class Connection:
         if self._aborted_by is not None:
             raise self._aborted_error()
         try:
+            self._clear_temporary_rows(tables.cleared_on_commit(self._table_catalog()))
             conn.execute("COMMIT")
         except duckdb.Error as exc:
             # A failed COMMIT (for example a key another connection committed first)
@@ -241,6 +251,7 @@ class Connection:
     def _restart(self) -> None:
         """Roll back the DuckDB transaction, if one is open, and open a new one."""
         conn = self._open()
+        self._catalog_changed()  # the rollback may undo DDL
         try:
             conn.execute("ROLLBACK")
         except duckdb.TransactionException:
@@ -266,7 +277,72 @@ class Connection:
             self._conn.close()
             self._conn = None
 
+    def _translated(self, sql: str) -> list[TranslatedStatement]:
+        """
+        Translate `sql`, reusing an earlier translation while the catalog is unchanged.
+
+        Translation depends on the catalog (column types), so the cache is emptied by
+        `_catalog_changed`: after this connection's DDL and after a rollback. DDL that
+        another connection commits to the same file is seen after that.
+        """
+        cached = self._translations.get(sql)
+        if cached is None:
+            cached = translate(sql, self._dialect, self._catalog_schema(), self._table_catalog())
+            if len(self._translations) >= _TRANSLATION_CACHE_SIZE:
+                self._translations.pop(next(iter(self._translations)))  # the oldest
+            self._translations[sql] = cached
+        return cached
+
+    def _catalog_changed(self) -> None:
+        self._translations.clear()
+        self._schema = None
+        self._tables = None
+        self._identity_sequences.clear()
+
     def _catalog_schema(self) -> dict[str, dict[str, str]] | None:
+        if self._schema is None:
+            self._schema = self._read_catalog_schema()
+        return self._schema or None
+
+    def _table_catalog(self) -> tables.Catalog:
+        """Foreign keys and other table settings (`tables`), primary keys and column order."""
+        if self._tables is None:
+            conn = self._open()
+            settings = {
+                str(name).lower(): info
+                for name, comment in conn.execute(
+                    "SELECT table_name, comment FROM duckdb_tables() WHERE comment LIKE ?",
+                    [tables.TABLE_COMMENT_PREFIX + "%"],
+                ).fetchall()
+                if (info := tables.TableInfo.from_comment(comment)) is not None
+            }
+            keys = {
+                str(name).lower(): tuple(str(c) for c in columns)
+                for name, columns in conn.execute(
+                    "SELECT table_name, constraint_column_names FROM duckdb_constraints() "
+                    "WHERE constraint_type = 'PRIMARY KEY'"
+                ).fetchall()
+            }
+            columns: dict[str, list[str]] = {}
+            for name, column in conn.execute(
+                "SELECT table_name, column_name FROM duckdb_columns() WHERE NOT internal "
+                "ORDER BY table_name, column_index"
+            ).fetchall():
+                columns.setdefault(str(name).lower(), []).append(str(column))
+            self._tables = tables.Catalog(
+                tables=settings,
+                primary_keys=keys,
+                columns={name: tuple(names) for name, names in columns.items()},
+            )
+        return self._tables
+
+    def _clear_temporary_rows(self, names: list[str]) -> None:
+        """Delete the rows of global temporary tables (at commit, or as a session starts)."""
+        conn = self._open()
+        for name in names:
+            conn.execute(exp.delete(exp.to_table(name)).sql("duckdb"))
+
+    def _read_catalog_schema(self) -> dict[str, dict[str, str]]:
         """
         Table -> column -> declared type, read from DuckDB, in column order.
 
@@ -275,7 +351,7 @@ class Connection:
         (MySQL `BIT(n)`, Oracle `FLOAT`).
         """
         if self._dialect not in ("tsql", "postgres", "oracle", "mysql", "db2"):
-            return None
+            return {}
         rows = (
             self._open()
             .execute(
@@ -377,6 +453,9 @@ class Connection:
         tb: TracebackType | None,
     ) -> None:
         self.close()
+
+
+_TRANSLATION_CACHE_SIZE = 512
 
 
 def _driver_names(names: tuple[str, ...], duckdb_names: tuple[str, ...]) -> tuple[str, ...]:

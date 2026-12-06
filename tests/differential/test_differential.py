@@ -13,29 +13,34 @@ from tests.differential.cases import CASES as BASE_CASES
 from tests.differential.cases import ENGINES, SETUP, SETUP_BY_ENGINE, Case
 from tests.differential.coverage_cases import COVERAGE_CASES
 from tests.differential.db2_cases import DB2_CASES
+from tests.differential.schema_cases import SCHEMA_CASES
 
-CASES: tuple[Case, ...] = BASE_CASES + COVERAGE_CASES + APP_CASES + DB2_CASES
+CASES: tuple[Case, ...] = BASE_CASES + COVERAGE_CASES + APP_CASES + SCHEMA_CASES + DB2_CASES
 
 pytestmark = pytest.mark.differential
 
 CASE_BY_NAME: dict[str, Case] = {case.name: case for case in CASES}
 
-# Run on the real engine before each case: drop what earlier cases left (table t, DB2's
-# table ty, the sequence s). polyquack starts from a new file each time.
+# Run on the real engine before each case: drop what earlier cases left (tables tc and t,
+# DB2's table ty, the sequence s). polyquack starts from a new file each time.
 DROP_TABLE: dict[str, str] = {
-    "postgres": "DROP TABLE IF EXISTS t; DROP SEQUENCE IF EXISTS s",
-    "mysql": "DROP TABLE IF EXISTS t",
+    "postgres": "DROP TABLE IF EXISTS tc; DROP TABLE IF EXISTS t; DROP SEQUENCE IF EXISTS s",
+    "mysql": "DROP TABLE IF EXISTS tc, t",
     "oracle": (
         "BEGIN "
+        "BEGIN EXECUTE IMMEDIATE 'DROP TABLE tc'; EXCEPTION WHEN OTHERS THEN NULL; END; "
         "BEGIN EXECUTE IMMEDIATE 'DROP TABLE t'; EXCEPTION WHEN OTHERS THEN NULL; END; "
         "BEGIN EXECUTE IMMEDIATE 'DROP SEQUENCE s'; EXCEPTION WHEN OTHERS THEN NULL; END; "
         "END;"
     ),
-    "tsql": "IF OBJECT_ID('t', 'U') IS NOT NULL DROP TABLE t; DROP SEQUENCE IF EXISTS s",
+    "tsql": (
+        "IF OBJECT_ID('tc', 'U') IS NOT NULL DROP TABLE tc; "
+        "IF OBJECT_ID('t', 'U') IS NOT NULL DROP TABLE t; DROP SEQUENCE IF EXISTS s"
+    ),
     "db2": (
         "BEGIN DECLARE CONTINUE HANDLER FOR SQLSTATE '42704' BEGIN END; "
-        "EXECUTE IMMEDIATE 'DROP TABLE t'; EXECUTE IMMEDIATE 'DROP TABLE ty'; "
-        "EXECUTE IMMEDIATE 'DROP SEQUENCE s'; END"
+        "EXECUTE IMMEDIATE 'DROP TABLE tc'; EXECUTE IMMEDIATE 'DROP TABLE t'; "
+        "EXECUTE IMMEDIATE 'DROP TABLE ty'; EXECUTE IMMEDIATE 'DROP SEQUENCE s'; END"
     ),
 }
 
