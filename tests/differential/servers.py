@@ -59,6 +59,7 @@ def running_server(
     is_ready: Callable[[int], bool],
     startup_timeout: float,
     args: list[str] | None = None,
+    docker_args: list[str] | None = None,
 ) -> Iterator[Server]:
     """Run a database container and wait until it accepts connections.
 
@@ -69,6 +70,7 @@ def running_server(
         is_ready: Returns True once a connection to the given local port succeeds.
         startup_timeout: Seconds to wait before giving up.
         args: Extra arguments placed after the image name.
+        docker_args: Extra `docker run` options placed before the image name.
 
     Yields:
         The running Server.
@@ -80,6 +82,7 @@ def running_server(
     command = ["docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1::{container_port}"]
     for key, value in env.items():
         command += ["-e", f"{key}={value}"]
+    command += docker_args or []
     command.append(image)
     command += args or []
     subprocess.run(

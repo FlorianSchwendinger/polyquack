@@ -22,7 +22,8 @@ class Cursor:
     InterfaceError), including a second `close()`, except `rowcount` (-1) and
     `statement` (None). A cursor of a closed connection raises it too.
 
-    shortcut: lastrowid is not provided; DuckDB has no last-insert id (use RETURNING).
+    `lastrowid` is the identity value the last INSERT generated for T-SQL, MySQL and DB2
+    (as pymssql and pymysql report it), else None.
     """
 
     def __init__(self, connection: Connection) -> None:
@@ -30,6 +31,7 @@ class Cursor:
         self._rows: list[tuple[Any, ...]] | None = None
         self._columns: tuple[str, ...] = ()
         self._rowcount: int = -1
+        self._lastrowid: int | None = None
         self._statement: str | None = None
         self._prepared: str | None = None
         self._bindvars: Any = ()
@@ -112,11 +114,13 @@ class Cursor:
         self._check_open()
         text = self._resolve(sql)
         total = 0
+        lastrowid = None
         for params in seq_of_params:
             self._bindvars = params
             outcome = self._connection.query(text, params)
             total += max(outcome.rowcount, 0)
-        self._apply(QueryResult(rows=[], columns=(), rowcount=total))
+            lastrowid = outcome.lastrowid
+        self._apply(QueryResult(rows=[], columns=(), rowcount=total, lastrowid=lastrowid))
         return self
 
     @property
@@ -124,10 +128,17 @@ class Cursor:
         """Rows affected by the last DML statement, or -1 when not reported (or closed)."""
         return -1 if self._closed else self._rowcount
 
+    @property
+    def lastrowid(self) -> int | None:
+        """Identity value the last INSERT generated (T-SQL, MySQL, DB2), else None."""
+        self._check_open()
+        return self._lastrowid
+
     def _apply(self, outcome: QueryResult) -> None:
         self._rows = outcome.rows
         self._columns = outcome.columns
         self._rowcount = outcome.rowcount
+        self._lastrowid = outcome.lastrowid
         self._pos = 0
 
     def fetchone(self) -> tuple[Any, ...] | None:

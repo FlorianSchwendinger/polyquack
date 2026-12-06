@@ -6,11 +6,12 @@ It relies on sqlglot parser internals (`_parse_statement`, `_parse_term`, `_pars
 tests/test_db2.py catches a break.
 """
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Final
 
 from sqlglot import TokenType, exp
-from sqlglot.dialects.dialect import Dialect, NormalizationStrategy
+from sqlglot.dialects.dialect import Dialect, NormalizationStrategy, build_formatted_time
+from sqlglot.helper import seq_get
 from sqlglot.parser import Parser
 from sqlglot.tokens import Tokenizer
 
@@ -41,6 +42,9 @@ class DataChangeTable(exp.Expression):
 class DB2Tokenizer(Tokenizer):
     """DB2 LUW tokens: two-word special registers and DB2-only type names."""
 
+    # X'0102' (CHAR FOR BIT DATA) and BX'0102' (BINARY) are both bytes.
+    HEX_STRINGS = [("X'", "'"), ("x'", "'"), ("BX'", "'"), ("bx'", "'")]  # noqa: RUF012
+
     KEYWORDS = {  # noqa: RUF012 - sqlglot's Tokenizer declares this as a plain dict
         **Tokenizer.KEYWORDS,
         "CURRENT DATE": TokenType.CURRENT_DATE,
@@ -52,7 +56,57 @@ class DB2Tokenizer(Tokenizer):
         "GRAPHIC": TokenType.CHAR,
         "VARGRAPHIC": TokenType.VARCHAR,
         "DBCLOB": TokenType.TEXT,
+        # DB2 FLOAT is a DOUBLE (FLOAT(n) a REAL for n <= 24); REAL stays a 4-byte FLOAT.
+        "FLOAT": TokenType.DOUBLE,
     }
+
+
+def _cast(type_sql: str) -> Callable[[list[exp.Expr]], exp.Expr]:
+    """Build DB2's cast functions (`INTEGER(x)`, `DOUBLE(x)`, ...): one argument only."""
+
+    def build(args: list[exp.Expr]) -> exp.Expr:
+        if len(args) != 1:
+            return exp.Anonymous(this=type_sql, expressions=args)  # DuckDB rejects it
+        return exp.Cast(this=args[0], to=exp.DataType.build(type_sql))
+
+    return build
+
+
+def _decimal(args: list[exp.Expr]) -> exp.Expr:
+    """DECIMAL(x, precision = 15, scale = 0), as DB2 defines it."""
+    precision = seq_get(args, 1)
+    scale = seq_get(args, 2)
+    p = precision.name if isinstance(precision, exp.Literal) else "15"
+    s = scale.name if isinstance(scale, exp.Literal) else "0"
+    return exp.Cast(this=args[0], to=exp.DataType.build(f"DECIMAL({p},{s})"))
+
+
+def _days(args: list[exp.Expr]) -> exp.Expr:
+    """DAYS(d): 1 for 0001-01-01, so the proleptic Gregorian ordinal (`date.toordinal()`)."""
+    since = exp.DateDiff(
+        this=exp.Cast(this=args[0], to=exp.DataType.build("DATE")),
+        expression=exp.Cast(this=exp.Literal.string("0001-01-01"), to=exp.DataType.build("DATE")),
+        unit=exp.var("DAY"),
+    )
+    return exp.Paren(this=exp.Add(this=since, expression=exp.Literal.number(1)))
+
+
+def _microsecond(args: list[exp.Expr]) -> exp.Expr:
+    """MICROSECOND(ts) is the fraction of the second; DuckDB's includes the seconds."""
+    part = exp.Extract(this=exp.var("MICROSECOND"), expression=seq_get(args, 0))
+    return exp.Paren(this=exp.Mod(this=part, expression=exp.Literal.number(1_000_000)))
+
+
+def _translate(args: list[exp.Expr]) -> exp.Expr:
+    """DB2 TRANSLATE(x, to, from) puts `to` before `from`; TRANSLATE(x) is UPPER(x)."""
+    if len(args) == 1:
+        return exp.Upper(this=args[0])
+    if len(args) == 3:
+        return exp.Anonymous(this="TRANSLATE", expressions=[args[0], args[2], args[1]])
+    return exp.Anonymous(this="DB2_TRANSLATE", expressions=args)  # DuckDB rejects it
+
+
+_TO_TIMESTAMP: Final = build_formatted_time(exp.StrToTime, "oracle")  # Oracle's format models
 
 
 class DB2Parser(Parser):
@@ -65,10 +119,95 @@ class DB2Parser(Parser):
     read-only clauses (`WITH UR`, `OPTIMIZE FOR n ROWS`, `FOR READ ONLY`).
     """
 
+    FUNCTIONS = {  # noqa: RUF012 - sqlglot's Parser declares this as a plain dict
+        **Parser.FUNCTIONS,
+        "INTEGER": _cast("INT"),
+        "INT": _cast("INT"),
+        "BIGINT": _cast("BIGINT"),
+        "SMALLINT": _cast("SMALLINT"),
+        "DOUBLE": _cast("DOUBLE"),
+        "FLOAT": _cast("DOUBLE"),
+        "REAL": _cast("REAL"),
+        "VARCHAR": _cast("VARCHAR"),
+        "DECIMAL": _decimal,
+        "DEC": _decimal,
+        "DAYS": _days,
+        "MICROSECOND": _microsecond,
+        "TRANSLATE": _translate,
+        # CHAR(x) depends on the type of x: `rewrites._char` (sqlglot reads it as CHR).
+        "CHAR": lambda args: exp.Anonymous(this="CHAR", expressions=args),
+        "VALUE": lambda args: exp.Coalesce(this=seq_get(args, 0), expressions=args[1:]),
+        "POSSTR": lambda args: exp.StrPosition(this=seq_get(args, 0), substr=seq_get(args, 1)),
+        "STRIP": lambda args: (
+            exp.Trim(this=args[0])
+            if len(args) == 1
+            else exp.Anonymous(this="STRIP", expressions=args)
+        ),
+        # Format models as Oracle's: polyquack formats them itself (`oracle_format`).
+        "VARCHAR_FORMAT": exp.ToChar.from_arg_list,
+        "TO_CHAR": exp.ToChar.from_arg_list,
+        "TIMESTAMP_FORMAT": _TO_TIMESTAMP,
+        "TO_DATE": _TO_TIMESTAMP,
+        "TO_TIMESTAMP": _TO_TIMESTAMP,
+    }
+    # CHAR(x) is not CHR(x) in DB2 (see FUNCTIONS).
+    FUNCTION_PARSERS = {k: v for k, v in Parser.FUNCTION_PARSERS.items() if k != "CHAR"}  # noqa: RUF012
+    NO_PAREN_FUNCTION_PARSERS = {  # noqa: RUF012 - sqlglot's Parser declares this as a plain dict
+        **Parser.NO_PAREN_FUNCTION_PARSERS,
+        "NEXT": lambda self: self._parse_next_value_for(),
+        "PREVIOUS": lambda self: self._parse_previous_value_for(),
+    }
     NO_PAREN_FUNCTIONS = {  # noqa: RUF012 - sqlglot's Parser declares this as a plain dict
         **Parser.NO_PAREN_FUNCTIONS,
         TokenType.CURRENT_SCHEMA: exp.CurrentSchema,
     }
+
+    def _parse_previous_value_for(self) -> exp.Expr | None:
+        """PREVIOUS VALUE FOR s: the sequence's last value in this session (currval)."""
+        if not self._match_text_seq("VALUE", "FOR"):
+            self._retreat(self._index - 1)
+            return None
+        sequence = self._parse_table_parts()
+        if sequence is None:
+            self.raise_error("Expecting a sequence name")
+            return None
+        name = exp.Literal.string(sequence.sql("duckdb"))
+        return self.expression(exp.Anonymous(this="currval", expressions=[name]))
+
+    def _parse_generated_as_identity(
+        self,
+    ) -> (
+        exp.GeneratedAsIdentityColumnConstraint
+        | exp.ComputedColumnConstraint
+        | exp.GeneratedAsRowColumnConstraint
+    ):
+        """
+        Parse GENERATED ... AS IDENTITY with DB2's options, which commas may separate.
+
+        Only START WITH and INCREMENT BY matter here; CACHE, CYCLE, MINVALUE and the
+        like are read and ignored. Anything else is sqlglot's (GENERATED ... AS (expr)).
+        """
+        index = self._index
+        always = not self._match_text_seq("BY", "DEFAULT")
+        if always:
+            self._match_text_seq("ALWAYS")
+        self._match(TokenType.ALIAS)
+        if not self._match_text_seq("IDENTITY"):
+            self._retreat(index)
+            return super()._parse_generated_as_identity()
+        node = exp.GeneratedAsIdentityColumnConstraint(this=always)
+        if self._match(TokenType.L_PAREN):
+            while not self._match(TokenType.R_PAREN):
+                if self._curr is None:
+                    self.raise_error("Expecting )")
+                    break
+                if self._match_text_seq("START", "WITH"):
+                    node.set("start", self._parse_bitwise())
+                elif self._match_text_seq("INCREMENT", "BY"):
+                    node.set("increment", self._parse_bitwise())
+                else:
+                    self._advance()  # a comma, or an option without effect here
+        return self.expression(node)
 
     def _parse_statement(self) -> exp.Expr | None:
         if self._match(TokenType.VALUES):

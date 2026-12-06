@@ -12,9 +12,13 @@ from polyquack.binds import BoundValues, Params, bind_all
 from polyquack.convert import row_converter
 from polyquack.cursor import Cursor
 from polyquack.errors import ConnectionClosedError, TransactionAbortedError, map_duckdb_error
+from polyquack.names import STAR
 from polyquack.result import QueryResult
 from polyquack.translate import (
     COMMENT_PREFIX,
+    DEFAULT_COLLATION,
+    IDENTITY_DIALECTS,
+    LAST_IDENTITY,
     ORACLE_TO_CHAR_DATE,
     ORACLE_TO_CHAR_NUMBER,
     STATEMENT_NOW,
@@ -50,9 +54,18 @@ class Connection:
         # An explicit BEGIN under autocommit suspends autocommit until COMMIT or ROLLBACK.
         self._explicit = False
         self._conn: duckdb.DuckDBPyConnection | None = duckdb.connect(str(path))
-        if self._dialect == "oracle":
+        collation = DEFAULT_COLLATION.get(self._dialect)
+        if collation is not None:
+            self._conn.execute(f"SET default_collation = '{collation}'")
+        if self._dialect in ("oracle", "db2"):  # DB2 VARCHAR_FORMAT uses Oracle's formats
             _register_oracle_functions(self._conn)
         self._statement_start = datetime.now(UTC)
+        # The last identity value an INSERT generated (SCOPE_IDENTITY(), LAST_INSERT_ID()),
+        # and each table's identity sequence (None: none), forgotten after DDL.
+        self._last_identity: int | None = None
+        self._identity_sequences: dict[str, str | None] = {}
+        if self._dialect in IDENTITY_DIALECTS:
+            self._register_last_identity(self._conn)
         if self._dialect in STATEMENT_TIME_DIALECTS:
             self._register_statement_time(self._conn)
         self._conn.execute("BEGIN")
@@ -162,15 +175,24 @@ class Connection:
             # SHOW, DESCRIBE, PRAGMA, DDL, ...: DuckDB answers statements without rows with
             # a single "Count" or "Success" status column.
             returns_rows = bool(columns) and columns not in (("Count",), ("Success",))
+        if statement.column_names is not None:
+            columns = _driver_names(statement.column_names, columns)
+        rows = result.fetchall() if returns_rows else []
+        rowcount = result.rowcount
+        if statement.is_ddl:
+            self._identity_sequences.clear()
+        lastrowid = None
+        if statement.insert_table is not None and self._dialect in IDENTITY_DIALECTS:
+            # After fetching: another query on `conn` would discard the rows.
+            lastrowid = self._note_identity(conn, statement.insert_table, rowcount)
         if not returns_rows:
-            return QueryResult(rows=[], columns=(), rowcount=result.rowcount)
-        rows = result.fetchall()
+            return QueryResult(rows=[], columns=(), rowcount=rowcount, lastrowid=lastrowid)
         convert = row_converter(self._dialect, statement.output_types, len(columns))
         if convert is not None:
             rows = [convert(row) for row in rows]
         # DML with RETURNING reports the affected rows, as psycopg and python-oracledb do.
         rowcount = len(rows) if statement.is_dml else -1
-        return QueryResult(rows=rows, columns=columns, rowcount=rowcount)
+        return QueryResult(rows=rows, columns=columns, rowcount=rowcount, lastrowid=lastrowid)
 
     def explain(self, sql: str) -> list[str]:
         """
@@ -270,6 +292,57 @@ class Connection:
             schema.setdefault(str(table), {})[str(column)] = declared
         return schema
 
+    def _note_identity(
+        self, conn: duckdb.DuckDBPyConnection, table: str, rowcount: int
+    ) -> int | None:
+        """
+        Remember the identity value the INSERT into `table` generated, and return it.
+
+        T-SQL SCOPE_IDENTITY() gives the last value of a multi-row INSERT, MySQL
+        LAST_INSERT_ID() the first. Returns None if `table` has no identity column.
+        """
+        key = table.lower()
+        if key not in self._identity_sequences:
+            row = conn.execute(
+                "SELECT regexp_extract(column_default, '^nextval\\(''(.*)''\\)$', 1) "
+                "FROM duckdb_columns() WHERE lower(table_name) = ? "
+                "AND column_default LIKE 'nextval(%' LIMIT 1",
+                [key],
+            ).fetchone()
+            self._identity_sequences[key] = str(row[0]) if row else None
+        sequence = self._identity_sequences[key]
+        if sequence is None:
+            return None
+        row = conn.execute(
+            "SELECT last_value, increment_by FROM duckdb_sequences() "
+            "WHERE sequence_name = ? OR schema_name || '.' || sequence_name = ?",
+            [sequence.strip('"'), sequence],
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        last, increment = int(row[0]), int(row[1])
+        if self._dialect == "mysql" and rowcount > 1:
+            last -= (rowcount - 1) * increment
+        self._last_identity = last
+        return last
+
+    def _register_last_identity(self, conn: duckdb.DuckDBPyConnection) -> None:
+        """Register `LAST_IDENTITY`, which returns the value `_note_identity` remembered."""
+        from duckdb.func import FunctionNullHandling  # noqa: PLC0415 - only some dialects
+        from duckdb.sqltypes import BIGINT  # noqa: PLC0415
+
+        def last_identity() -> int | None:
+            return self._last_identity
+
+        conn.create_function(
+            LAST_IDENTITY,
+            last_identity,
+            [],
+            BIGINT,
+            null_handling=FunctionNullHandling.SPECIAL,  # None: no INSERT generated a value
+            side_effects=False,
+        )
+
     def _register_statement_time(self, conn: duckdb.DuckDBPyConnection) -> None:
         """
         Register the functions that give the time the current statement started.
@@ -304,6 +377,23 @@ class Connection:
         tb: TracebackType | None,
     ) -> None:
         self.close()
+
+
+def _driver_names(names: tuple[str, ...], duckdb_names: tuple[str, ...]) -> tuple[str, ...]:
+    """
+    Merge the driver's column names with DuckDB's, which name the columns of a `*`.
+
+    Keeps DuckDB's names if the two cannot be lined up (several `*`, a count mismatch).
+    """
+    stars = names.count(STAR)
+    fixed = len(names) - stars
+    if stars == 0:
+        return names if len(names) == len(duckdb_names) else duckdb_names
+    if stars > 1 or len(duckdb_names) < fixed:
+        return duckdb_names
+    at = names.index(STAR)
+    expanded = len(duckdb_names) - fixed
+    return names[:at] + duckdb_names[at : at + expanded] + names[at + 1 :]
 
 
 def _register_oracle_functions(conn: duckdb.DuckDBPyConnection) -> None:

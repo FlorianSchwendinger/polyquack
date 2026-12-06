@@ -26,7 +26,9 @@ with connect("app.duckdb", dialect="postgres") as conn:
 - `connect(path, dialect, autocommit=False)` opens or creates the DuckDB file.
 - `execute(sql, params)` runs one or more statements and returns the rows of the last one.
 - `query(sql, params)` is like `execute`, but returns a `QueryResult` with `rows`, `columns` and `rowcount`.
-- `cursor()` returns a cursor with `execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`, `arraysize`, `description`, `rowcount`, `prepare`, `statement`, `bindnames`, `bindvars`, `close`.
+- `cursor()` returns a cursor with `execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`, `arraysize`, `description`, `rowcount`, `lastrowid`, `prepare`, `statement`, `bindnames`, `bindvars`, `close`.
+- `description` names the columns as the dialect's driver does: Oracle and DB2 upper-case unquoted names (`ID`); unnamed expressions are named as written, upper-cased without blanks (Oracle, `COUNT(*)`), by position (DB2, `1`), after the function (PostgreSQL, `count`, else `?column?`), exactly as written (MySQL), or `''` (SQL Server).
+- `lastrowid` is the identity value the last `INSERT` generated for T-SQL, MySQL and DB2 (as `SCOPE_IDENTITY()`, `LAST_INSERT_ID()`, `IDENTITY_VAL_LOCAL()` report it), else `None`.
 - `explain(sql)` returns the DuckDB statements that would run, without running them.
 - A closed cursor raises `ConnectionClosedError` (an `InterfaceError`) for every operation, including a second `close()`, as python-oracledb does; only `rowcount` (-1) and `statement` (None) stay readable. `fetchmany` with a negative size raises `InterfaceError`.
 - `commit()`, `rollback()`, `close()`; properties `dialect`, `autocommit` (settable) and `aborted`.
@@ -62,7 +64,7 @@ Dialect names are sqlglot dialect names, which describe SQL syntax (not drivers)
 
 An unknown dialect raises `UnsupportedDialectError` at `connect()`.
 
-**DB2 is experimental.** sqlglot has no DB2 dialect, so polyquack has its own parser, and it is not yet checked against a real DB2 server. It reads special registers (`CURRENT DATE`, `CURRENT TIMESTAMP`, ...), labeled durations (`d + 3 DAYS`), `VALUES` statements, `FROM SYSIBM.SYSDUMMY1`, `FOR BIT DATA` and `GRAPHIC` types, and `SELECT ... FROM FINAL TABLE (INSERT ...)` (FINAL/NEW TABLE of INSERT or UPDATE, OLD TABLE of DELETE). Trailing `WITH UR`, `OPTIMIZE FOR n ROWS` and `FOR READ ONLY` are ignored. Integer `/` truncates, `DECIMAL` defaults to `DECIMAL(5,0)`, and `DECFLOAT` is stored as `DECIMAL(38,10)`. DB2 functions (`VARCHAR_FORMAT`, `DAYS`, `INTEGER()`, ...), CHAR padding and result types as `ibm_db` returns them are not done yet. Anything the parser cannot read raises `TranslationError`.
+**DB2 is experimental.** sqlglot has no DB2 dialect, so polyquack has its own (`polyquack.db2`), checked against Db2 Community Edition 12 with `ibm_db` (`pytest -m differential -k db2`). It reads special registers (`CURRENT DATE`, `CURRENT TIMESTAMP`, ...), labeled durations (`d + 3 DAYS`), `VALUES` statements, `FROM SYSIBM.SYSDUMMY1`, `FOR BIT DATA`, `GRAPHIC` and `BX'...'`, and `SELECT ... FROM FINAL TABLE (INSERT ...)` (FINAL/NEW TABLE of INSERT or UPDATE, OLD TABLE of DELETE). Trailing `WITH UR`, `OPTIMIZE FOR n ROWS` and `FOR READ ONLY` are ignored. As in DB2: integer `/` and `AVG` of integers truncate, casts to integers and decimals truncate, `CHAR(n)` columns are blank-padded and text comparisons ignore trailing blanks, `DATE - DATE` is a date duration (`106` for 1 month 6 days), `DECIMAL` defaults to `DECIMAL(5,0)`, and `GREATEST`/`LEAST` are NULL for a NULL argument. DB2 functions such as `INTEGER()`, `DECIMAL()`, `CHAR()`, `DATE()`, `DAYS`, `VALUE`, `POSSTR`, `STRIP`, `TRANSLATE`, `VARCHAR_FORMAT` and `TIMESTAMP_FORMAT` are translated. Not done: column names (DB2 reports `ID` and `1`, `2`, ... for expressions; polyquack reports them as DuckDB does), decimal division returns a float, `DECFLOAT` is a `Decimal` (stored as `DECIMAL(38,10)`; `ibm_db` returns `str`), and `BLOB` is `bytes` (`ibm_db`: `memoryview`). Anything polyquack cannot translate raises `TranslationError`.
 
 ## Transactions
 
@@ -124,15 +126,23 @@ Storage follows the source types where DuckDB differs:
 - The current time is the time of each statement for Oracle, T-SQL (`GETDATE()`, `SYSDATETIME()`, `GETUTCDATE()`), MySQL (`NOW()`, `UTC_TIMESTAMP()`) and DB2 (`CURRENT TIMESTAMP`), as in those databases, also inside a transaction; every row of one statement sees the same time. PostgreSQL's `now()` is the start of the transaction, as in PostgreSQL. A column `DEFAULT` keeps DuckDB's function, which gives the start of the transaction, so that the file stays readable without polyquack.
 - Oracle `DATE` is stored as `TIMESTAMP` (an Oracle `DATE` has a time of day; python-oracledb returns `datetime`). Date arithmetic follows Oracle: `d + 1` adds a day, `d1 - d2` is a number of days.
 
+## Tables and text
+
+- Identity columns work in every dialect: T-SQL `IDENTITY(start, step)`, MySQL `AUTO_INCREMENT` (and `AUTO_INCREMENT=n`), PostgreSQL `SERIAL`, and `GENERATED ... AS IDENTITY`. Each becomes a DuckDB sequence `<table>_<column>_seq` and a column `DEFAULT`. Sequences work as `nextval('s')`, Oracle `s.NEXTVAL` / `s.CURRVAL`, and T-SQL / DB2 `NEXT VALUE FOR s`. `GENERATED ALWAYS` accepts explicit values, which the databases reject.
+- Upserts: PostgreSQL `ON CONFLICT`, MySQL `ON DUPLICATE KEY UPDATE` (with `VALUES(c)` or `AS new`), `INSERT IGNORE` and `REPLACE INTO`, and `MERGE` (Oracle `USING dual` too).
+- T-SQL and MySQL compare text ignoring case, as their default collations do, in `=`, `<`, `IN`, `LIKE`, `DISTINCT`, `GROUP BY` and `ORDER BY` (DuckDB's `default_collation` is set to `nocase`; for MySQL `nocase.noaccent`, since `utf8mb4_0900_ai_ci` ignores accents too). T-SQL and DB2 ignore trailing blanks in comparisons.
+- Oracle, DB2 and PostgreSQL tables keep their unquoted names folded as the database folds them (upper case, lower case), so `SELECT *` reports them so.
+
 ## Compatibility
 
-Checked against real servers in Docker for PostgreSQL, MySQL, Oracle and T-SQL (`pytest -m differential`). The T-SQL checks use Babelfish for PostgreSQL, a community image, not Microsoft SQL Server.
+Checked against real servers in Docker for PostgreSQL, MySQL, Oracle, T-SQL and DB2 (`pytest -m differential`): values, their Python types with `POLYQUACK_DIFF_EXACT=1`, and column names. The T-SQL checks use Babelfish for PostgreSQL, a community image, not Microsoft SQL Server: where Babelfish names an unaliased expression after its function, polyquack follows SQL Server (`''`), and Babelfish has no `MERGE`.
 
 Known differences, with the MySQL ones low priority:
 
 - MySQL `||` is logical OR, not concatenation.
-- MySQL `LIKE` is case-insensitive under its default collation; DuckDB is not.
-- `lastrowid` is not provided. DuckDB has no last-insert id; use `RETURNING`, which returns the rows and sets `rowcount`.
+- `lastrowid` is `None` for Oracle and PostgreSQL (their drivers report a ROWID or OID); use `RETURNING`.
+- An explicit value inserted into a MySQL `AUTO_INCREMENT` column does not move the counter on, as MySQL does.
+- T-SQL and MySQL `COLLATE` clauses are mapped by name: case-sensitive and binary collations (`Latin1_General_CS_AS`, `utf8mb4_bin`) compare exactly, `_CI` ones ignore case, `_AI` ones accents too. Other collation names raise an error.
 - T-SQL `OUTPUT inserted.c` / `deleted.c` works as `RETURNING`; `deleted.c` in an `UPDATE` and `OUTPUT ... INTO` raise `TranslationError`.
 - T-SQL `DATALENGTH` counts UTF-8 bytes of text; SQL Server counts `NVARCHAR` as UTF-16 and numbers by their storage size.
 - T-SQL `LIKE` is rewritten to `ILIKE`, which matches the default case-insensitive collation only.
@@ -170,6 +180,7 @@ pytest -m differential
 | MySQL      | `mysql:8.4`                            |
 | Oracle     | `gvenzl/oracle-free:slim-faststart`    |
 | T-SQL      | `jonathanpotts/babelfishpg` (Babelfish) |
+| DB2        | `icr.io/db2_community/db2` (privileged, about 3.7 GB, minutes to start; set `POLYQUACK_DIFF_DB2_PORT` to use a running one) |
 
 The first run pulls the images and can take several minutes. Mismatches that are known are marked as strict xfails; remove the marker when a case starts matching.
 

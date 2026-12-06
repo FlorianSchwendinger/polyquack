@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 
-ENGINES: tuple[str, ...] = ("postgres", "mysql", "oracle", "tsql")
+ENGINES: tuple[str, ...] = ("postgres", "mysql", "oracle", "tsql", "db2")
 
 # Common setup written in ANSI-style SQL that all three engines accept.
 SETUP: tuple[str, ...] = (
@@ -11,6 +11,11 @@ SETUP: tuple[str, ...] = (
     "INSERT INTO t (id, name) VALUES (2, 'bob')",
     "INSERT INTO t (id, name) VALUES (3, NULL)",
 )
+
+# Engines that need their own SETUP: DB2 rejects a primary key on a nullable column.
+SETUP_BY_ENGINE: dict[str, tuple[str, ...]] = {
+    "db2": ("CREATE TABLE t (id INT NOT NULL PRIMARY KEY, name VARCHAR(50))", *SETUP[1:]),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,15 +181,13 @@ CASES: tuple[Case, ...] = (
         },
     ),
     Case(
-        name="like_is_case_sensitive",
+        # Case-sensitive in PostgreSQL and Oracle; not in MySQL and SQL Server (collation).
+        name="like_case",
         queries={
             "postgres": "SELECT name FROM t WHERE name LIKE 'A%'",
             "mysql": "SELECT name FROM t WHERE name LIKE 'A%'",
             "oracle": "SELECT name FROM t WHERE name LIKE 'A%'",
             "tsql": "SELECT name FROM t WHERE name LIKE 'A%'",
-        },
-        known={
-            "mysql": "MySQL LIKE is case-insensitive under its default collation; DuckDB is not",
         },
     ),
     Case(

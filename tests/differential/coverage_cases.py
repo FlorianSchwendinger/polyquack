@@ -528,6 +528,33 @@ FIX_CASES: tuple[Case, ...] = (
         exact_types=True,
     ),
     Case(
+        # SQL Server truncates to an integer but rounds to a decimal; the others round.
+        name="casts_round_or_truncate",
+        queries={
+            "postgres": (
+                "SELECT CAST(2.7 AS INT), CAST(-2.7 AS INT), CAST(2.7E0 AS INT), "
+                "CAST(-2.5E0 AS INT), CAST(1.25 AS DECIMAL(3,1)), CAST(-1.35 AS DECIMAL(3,1))"
+            ),
+            "mysql": (
+                "SELECT CAST(2.7 AS SIGNED), CAST(-2.7 AS SIGNED), CAST(2.7E0 AS SIGNED), "
+                "CAST(-2.5E0 AS SIGNED), CAST(1.25 AS DECIMAL(3,1)), CAST(-1.35 AS DECIMAL(3,1))"
+            ),
+            "oracle": (
+                "SELECT CAST(2.7 AS INT), CAST(-2.7 AS INT), CAST(2.7E0 AS INT), "
+                "CAST(-2.5E0 AS INT), CAST(1.25 AS DECIMAL(3,1)), CAST(-1.35 AS DECIMAL(3,1)) "
+                "FROM dual"
+            ),
+            "tsql": (
+                "SELECT CAST(2.7 AS INT), CAST(-2.7 AS INT), CAST(2.7E0 AS INT), "
+                "CAST(-2.5E0 AS INT), CAST(1.25 AS DECIMAL(3,1)), CAST(-1.35 AS DECIMAL(3,1))"
+            ),
+        },
+        known={
+            "postgres": "PostgreSQL reads 2.5E0 as NUMERIC (rounds -2.5 to -3); DuckDB as "
+            "DOUBLE (rounds half to even: -2)",
+        },
+    ),
+    Case(
         name="postgres_returning",
         queries={"postgres": "INSERT INTO t (id, name) VALUES (9, 'z') RETURNING id, name"},
     ),

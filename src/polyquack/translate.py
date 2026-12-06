@@ -12,17 +12,19 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialects
 from sqlglot.errors import ErrorLevel, SqlglotError
 from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, build_scope
 
-from polyquack import db2, oracle_format
+from polyquack import db2, names, oracle_format
 from polyquack.dialects import BIND_POSITION, MySQLPlaceholders, OracleBinds, TSQLOutput
 from polyquack.errors import TranslationError, UnsupportedDialectError
 
 TARGET_DIALECT: Final = "duckdb"
 
 # DuckDB column comments that record a declared type DuckDB cannot express:
-# "polyquack:BIT(n)" for MySQL BIT(n) and "polyquack:FLOAT" for Oracle FLOAT.
+# "polyquack:BIT(n)" for MySQL BIT(n), "polyquack:FLOAT" for Oracle FLOAT, and
+# "polyquack:CHAR(n)" for DB2 CHAR(n).
 COMMENT_PREFIX: Final = "polyquack:"
 
 # Oracle NUMBER without precision. DuckDB has no decimal floating point type, so it is
@@ -66,6 +68,9 @@ class TranslatedStatement:
             DDL, ...): `Connection` then decides from DuckDB's result columns.
         is_dml: Whether the statement is INSERT, UPDATE, DELETE or MERGE.
         is_ddl: Whether the statement is CREATE, ALTER or DROP (the catalog changes).
+        insert_table: The table an INSERT writes to (for the identity value it generates).
+        column_names: The result's column names as the dialect's driver reports them, with
+            `names.STAR` for a `*`; None to keep DuckDB's names.
 
     """
 
@@ -79,6 +84,8 @@ class TranslatedStatement:
     returns_rows: bool | None = None
     is_dml: bool = False
     is_ddl: bool = False
+    insert_table: str | None = None
+    column_names: tuple[str, ...] | None = None
 
 
 def validate_dialect(dialect: str) -> str:
@@ -130,17 +137,25 @@ def translate(
     except SqlglotError as exc:
         raise TranslationError(f"Cannot parse {dialect} SQL: {exc}") from exc
     statements: list[TranslatedStatement] = []
-    for expression in expressions:
+    sources = names.statement_sources(sql, read)
+    if len(sources) != len(expressions):
+        sources = [[] for _ in expressions]  # cannot line up: names from the AST alone
+    for expression, source in zip(expressions, sources, strict=True):
         if expression is None:
             continue
         control = _control_action(expression)
         if control is not None:
             statements.append(TranslatedStatement(sql="", control=control))
             continue
+        column_names = names.column_names(expression, source, sql, dialect)
+        if dialect in _FOLDING_DIALECTS and isinstance(expression, (exp.Create, exp.Alter)):
+            # Store names as the database folds them, so that `*` reports them so too.
+            expression = normalize_identifiers(expression, dialect=read)
         if dialect == "db2":
             expression = db2.data_change(expression)
         _apply_dialect_semantics(expression, dialect, read, schema)
-        comments = _declared_type_columns(expression, dialect)
+        _sequence_calls(expression, dialect)
+        comments = _identity_columns(expression) + _declared_type_columns(expression, dialect)
         output_types = None
         if dialect in ("oracle", "mysql"):
             output_types = _output_types(expression, read, schema)
@@ -170,6 +185,8 @@ def translate(
                 returns_rows=_returns_rows(expression),
                 is_dml=isinstance(expression, _DML),
                 is_ddl=isinstance(expression, (exp.Create, exp.Alter, exp.Drop)),
+                insert_table=_insert_table(expression),
+                column_names=column_names,
             )
         )
         statements.extend(TranslatedStatement(sql=comment) for comment in comments)
@@ -229,9 +246,10 @@ def _apply_dialect_semantics(
     - T-SQL DATALENGTH maps to octet_length of the BLOB cast (same UTF-8 bytes for text).
     - T-SQL `+` with a string literal or text column becomes `||`; numeric `+` is unchanged.
     - PostgreSQL, T-SQL and DB2 integer `/` integer become a truncated BIGINT.
+    - T-SQL and DB2 casts to integers truncate (DB2: to decimals too; `_truncating_casts`).
     - DB2 special registers and types: see `polyquack.db2`.
     - T-SQL LIKE is case-insensitive under its default collation, so it becomes ILIKE.
-    - T-SQL LEN ignores trailing spaces; AVG of integers is an integer (truncated).
+    - T-SQL LEN ignores trailing spaces; T-SQL and DB2 AVG of integers is an integer.
     - Oracle CONCAT treats NULL as ''; GREATEST/LEAST return NULL for any NULL argument.
     """
     if dialect == "oracle":
@@ -265,9 +283,30 @@ def _apply_dialect_semantics(
         _oracle_to_char(expression, read, schema)
         _oracle_dates(expression, read, schema)
         _oracle_types(expression)
+    if dialect == "tsql":
+        # CONVERT(type, value) without a style is a CAST: an error for bad input, where
+        # sqlglot's TRY_CAST would give NULL.
+        for convert in list(expression.find_all(exp.Convert)):
+            if convert.args.get("style") is None and isinstance(convert.this, exp.DataType):
+                convert.replace(exp.Cast(this=convert.expression, to=convert.this))
+    if dialect in DEFAULT_COLLATION:
+        _collations(expression)
+    if dialect == "mysql":
+        _mysql_upserts(expression)
+    if dialect == "oracle" and isinstance(expression, exp.Merge):
+        using = expression.args.get("using")
+        if isinstance(using, exp.Table) and using.name.lower() == "dual" and not using.db:
+            one_row = exp.select(exp.alias_(exp.Literal.number(1), "dummy"))
+            expression.set("using", exp.Subquery(this=one_row, alias=exp.TableAlias(this="dual")))
+    if dialect in ("tsql", "db2"):
+        _truncating_casts(expression, read, schema, decimals=dialect == "db2")
+        _blank_padded_comparisons(expression, read, schema)
     if dialect == "db2":
         _drop_dummy_table(expression, "sysdummy1", "sysibm")
-        db2.rewrite(expression)
+        db2.rewrite(
+            expression, lambda classes: _typed_pairs(expression, classes, read, schema), schema
+        )
+        _oracle_to_char(expression, read, schema)
     if dialect in ("postgres", "tsql", "db2"):
         # PostgreSQL, T-SQL and DB2 integer / integer truncate toward zero; DuckDB returns a
         # fraction.
@@ -293,6 +332,15 @@ def _apply_dialect_semantics(
         _mysql_decimal_results(expression, read, schema)
     if dialect in ("mysql", "tsql", "db2"):
         _date_arithmetic_keeps_date(expression, read, schema)
+    if dialect in ("tsql", "db2"):
+        # AVG of integers is an integer, truncated (DB2: of decimals a decimal).
+        for avg, typed in _typed_pairs(expression, (exp.Avg,), read, schema):
+            if _is_integer_typed(typed.this):
+                truncated = exp.Anonymous(this="TRUNC", expressions=[avg.copy()])
+                avg.replace(exp.Cast(this=truncated, to=exp.DataType.build("BIGINT")))
+            elif dialect == "db2" and (_decimal_scale(typed.this) or 0) > 0:
+                # DB2 AVG of a decimal is a decimal (ibm_db gives Decimal).
+                avg.replace(exp.Cast(this=avg.copy(), to=exp.DataType.build("DECIMAL(38,16)")))
     if dialect == "tsql":
         # T-SQL BIT is a 0/1 flag that drivers return as bool; DuckDB BIT is a bit string.
         for data_type in list(expression.find_all(exp.DataType)):
@@ -304,10 +352,6 @@ def _apply_dialect_semantics(
             like.replace(exp.ILike(this=like.this, expression=like.expression))
         for length in expression.find_all(exp.Length):
             length.set("this", exp.Trim(this=length.this, position="TRAILING"))
-        for avg, typed in _typed_pairs(expression, (exp.Avg,), read, schema):
-            if _is_integer_typed(typed.this):
-                truncated = exp.Anonymous(this="TRUNC", expressions=[avg.copy()])
-                avg.replace(exp.Cast(this=truncated, to=exp.DataType.build("BIGINT")))
         for node in list(expression.find_all(exp.Anonymous)):
             if node.name.upper() == "DATALENGTH" and len(node.expressions) == 1:
                 node.replace(_byte_length(node.expressions[0]))
@@ -369,6 +413,261 @@ def _statement_time(expression: exp.Expr, dialect: str) -> None:
             node.replace(replacement)
 
 
+# Dialects that fold unquoted names: Oracle and DB2 to upper case, PostgreSQL to lower.
+_FOLDING_DIALECTS: Final = frozenset({"oracle", "db2", "postgres"})
+
+
+# Integer column types for PostgreSQL's SERIAL types.
+_SERIALS: Final = {
+    exp.DataType.Type.SMALLSERIAL: "SMALLINT",
+    exp.DataType.Type.SERIAL: "INT",
+    exp.DataType.Type.BIGSERIAL: "BIGINT",
+}
+
+
+def _identity_columns(expression: exp.Expr) -> list[str]:
+    """
+    Turn identity and auto-increment columns into a DuckDB sequence and a DEFAULT.
+
+    T-SQL IDENTITY(start, increment), MySQL AUTO_INCREMENT (and the table's
+    AUTO_INCREMENT=n), PostgreSQL SERIAL, and GENERATED ... AS IDENTITY (PostgreSQL,
+    Oracle, DB2). The sequence is named `<table>_<column>_seq`, as PostgreSQL names a
+    SERIAL's. Returns the statements to run after CREATE TABLE: the sequence is created
+    afresh (a dropped table leaves its sequence behind) and attached as the column's
+    DEFAULT, so that CREATE TABLE still fails first if the table exists.
+
+    GENERATED ALWAYS accepts explicit values here, where the databases reject them.
+    """
+    if not isinstance(expression, exp.Create) or not isinstance(expression.this, exp.Schema):
+        return []
+    table = expression.this.this
+    if not isinstance(table, exp.Table):
+        return []
+    properties = expression.args.get("properties")
+    table_start: exp.Expr | None = None
+    if isinstance(properties, exp.Properties):
+        for prop in list(properties.expressions):
+            if isinstance(prop, exp.AutoIncrementProperty):
+                table_start = prop.this
+                prop.pop()
+    exists = bool(expression.args.get("exists"))
+    statements: list[str] = []
+    for column in expression.this.expressions:
+        if not isinstance(column, exp.ColumnDef):
+            continue
+        identity: tuple[exp.Expr | None, exp.Expr | None] | None = None
+        for constraint in list(column.constraints):
+            kind = constraint.kind
+            if isinstance(kind, exp.GeneratedAsIdentityColumnConstraint) and not kind.args.get(
+                "expression"
+            ):
+                identity = (kind.args.get("start"), kind.args.get("increment"))
+                constraint.pop()
+            elif isinstance(kind, exp.AutoIncrementColumnConstraint):
+                identity = (table_start, None)
+                constraint.pop()
+        data_type = column.args.get("kind")
+        if isinstance(data_type, exp.DataType) and data_type.this in _SERIALS:
+            column.set("kind", exp.DataType.build(_SERIALS[data_type.this]))
+            identity = (None, None)
+        if identity is None:
+            continue
+        start, increment = (part.sql(TARGET_DIALECT) if part else "1" for part in identity)
+        sequence = exp.to_identifier(f"{table.name}_{column.name}_seq")
+        qualified = exp.Table(this=sequence, db=table.args.get("db")).sql(TARGET_DIALECT)
+        if not exists:
+            statements.append(f"DROP SEQUENCE IF EXISTS {qualified}")
+        statements.append(
+            f"CREATE SEQUENCE {'IF NOT EXISTS ' if exists else ''}{qualified} "
+            f"START {start} INCREMENT {increment}"
+        )
+        default = exp.Anonymous(this="nextval", expressions=[exp.Literal.string(qualified)])
+        statements.append(
+            f"ALTER TABLE {table.sql(TARGET_DIALECT)} ALTER COLUMN "
+            f"{column.this.sql(TARGET_DIALECT)} SET DEFAULT {default.sql(TARGET_DIALECT)}"
+        )
+    return statements
+
+
+def _insert_table(expression: exp.Expr) -> str | None:
+    if not isinstance(expression, exp.Insert):
+        return None
+    target = expression.this
+    table = target.this if isinstance(target, exp.Schema) else target
+    return table.name if isinstance(table, exp.Table) else None
+
+
+# Functions that return the last identity value this connection generated, by dialect,
+# and the type the driver returns it as (SQL Server and DB2: a NUMERIC, so a Decimal).
+_LAST_IDENTITY: Final = {
+    "tsql": ({"SCOPE_IDENTITY", "@@IDENTITY"}, "DECIMAL(38,0)"),
+    "mysql": ({"LAST_INSERT_ID"}, "BIGINT"),
+    "db2": ({"IDENTITY_VAL_LOCAL"}, "DECIMAL(31,0)"),
+}
+LAST_IDENTITY: Final = "polyquack_last_identity"
+
+# DuckDB's default collation per dialect, as `Connection` sets it: SQL Server's and
+# MySQL's default collations ignore case (MySQL 8's utf8mb4_0900_ai_ci accents too), in
+# =, <, IN, LIKE, DISTINCT, GROUP BY and ORDER BY.
+DEFAULT_COLLATION: Final = {"tsql": "nocase", "mysql": "nocase.noaccent"}
+IDENTITY_DIALECTS: Final = frozenset(_LAST_IDENTITY)
+
+
+def _sequence_calls(expression: exp.Expr, dialect: str) -> None:
+    """
+    Map sequence and identity functions to DuckDB.
+
+    NEXT VALUE FOR s (T-SQL, DB2) and Oracle s.NEXTVAL / s.CURRVAL become nextval('s') /
+    currval('s'). SCOPE_IDENTITY(), @@IDENTITY, LAST_INSERT_ID() and IDENTITY_VAL_LOCAL()
+    become `LAST_IDENTITY`, which `Connection` registers.
+    """
+    for next_value in list(expression.find_all(exp.NextValueFor)):
+        sequence_name = exp.Literal.string(next_value.this.sql(TARGET_DIALECT))
+        next_value.replace(exp.Anonymous(this="nextval", expressions=[sequence_name]))
+    if dialect == "oracle":
+        for column in list(expression.find_all(exp.Column)):
+            function = {"NEXTVAL": "nextval", "CURRVAL": "currval"}.get(column.name.upper())
+            if function and column.table and not column.this.quoted:
+                sequence = exp.Table(this=column.args["table"], db=column.args.get("db"))
+                sequence_name = exp.Literal.string(sequence.sql(TARGET_DIALECT))
+                column.replace(exp.Anonymous(this=function, expressions=[sequence_name]))
+    names, kind = _LAST_IDENTITY.get(dialect, (set(), ""))
+    for node in list(expression.find_all(exp.Anonymous, exp.Parameter)):
+        if isinstance(node, exp.Parameter):
+            # T-SQL @@IDENTITY parses as a parameter of a parameter.
+            inner = node.this
+            called = f"@@{inner.name}" if isinstance(inner, exp.Parameter) else ""
+        else:
+            called = node.name
+        if called.upper() in names and not (isinstance(node, exp.Anonymous) and node.expressions):
+            last = exp.Anonymous(this=LAST_IDENTITY)
+            node.replace(exp.Cast(this=last, to=exp.DataType.build(kind)))
+
+
+def _duckdb_collation(name: str) -> exp.Expr | None:
+    """
+    Return DuckDB's collation for a SQL Server or MySQL one, or None if unknown.
+
+    Case-sensitive and binary collations (`Latin1_General_CS_AS`, `utf8mb4_bin`) compare
+    exactly; `_CI` ones ignore case, and `_AI` ones accents too.
+    """
+    lowered = name.lower()
+    if lowered.endswith(("_bin", "_bin2")) or "_cs" in lowered or lowered == "binary":
+        return exp.to_identifier("binary", quoted=True)  # a keyword in DuckDB
+    if "_ci" in lowered:
+        return exp.var("nocase.noaccent" if "_ai" in lowered else "nocase")
+    return None
+
+
+def _collations(expression: exp.Expr) -> None:
+    """Map COLLATE clauses to DuckDB's collations; unknown names are left to fail."""
+    for node in expression.find_all(exp.Collate, exp.CollateColumnConstraint):
+        key = "expression" if isinstance(node, exp.Collate) else "this"
+        collation = _duckdb_collation(node.args[key].name)
+        if collation is not None:
+            node.set(key, collation)
+
+
+def _mysql_upserts(expression: exp.Expr) -> None:
+    """
+    MySQL upserts in DuckDB's forms.
+
+    `ON DUPLICATE KEY UPDATE c = VALUES(c)` (or `AS new ... c = new.c`) becomes
+    `ON CONFLICT DO UPDATE SET c = excluded.c`; INSERT IGNORE becomes INSERT OR IGNORE;
+    REPLACE INTO (parsed by `MySQLPlaceholders`) is INSERT OR REPLACE.
+    """
+    if not isinstance(expression, exp.Insert):
+        return
+    if expression.args.get("ignore"):
+        expression.set("ignore", None)
+        expression.set("alternative", "IGNORE")
+    conflict = expression.args.get("conflict")
+    if not isinstance(conflict, exp.OnConflict) or not conflict.args.get("duplicate"):
+        return
+    source = expression.expression
+    alias = source.alias if source is not None else ""
+    if alias:
+        source.set("alias", None)  # `VALUES (...) AS new`
+    for node in list(conflict.find_all(exp.Anonymous, exp.Column)):
+        if isinstance(node, exp.Anonymous) and node.name.upper() == "VALUES":
+            node.replace(exp.column(node.expressions[0].name, table="excluded"))
+        elif isinstance(node, exp.Column) and alias and node.table.lower() == alias.lower():
+            node.set("table", exp.to_identifier("excluded"))
+    conflict.set("duplicate", False)
+    conflict.set("action", exp.var("DO UPDATE"))
+
+
+_COMPARISONS: Final = (exp.EQ, exp.NEQ, exp.LT, exp.GT, exp.LTE, exp.GTE)
+
+
+def _blank_padded_comparisons(
+    expression: exp.Expr,
+    read: str | type[sqlglot.Dialect],
+    schema: Mapping[str, Mapping[str, str]] | None,
+) -> None:
+    """
+    Compare text ignoring trailing blanks, as SQL Server and DB2 do: 'a' = 'a  '.
+
+    They compare as if the shorter value were padded with blanks (MySQL 8 and PostgreSQL
+    do not; Oracle only for CHAR).
+
+    Both sides of a text comparison lose their trailing blanks; a bind value counts as
+    text when the other side is text.
+    """
+    classes = (*_COMPARISONS, exp.In, exp.Between)
+    for node, typed in _typed_pairs(expression, classes, read, schema):
+        if isinstance(node, exp.In):
+            if not node.expressions:
+                continue  # IN (subquery): its values cannot be trimmed here
+            sides = [node.this, *node.expressions]
+            typed_sides = [typed.this, *typed.expressions]
+        else:
+            keys = (
+                ("this", "low", "high") if isinstance(node, exp.Between) else ("this", "expression")
+            )
+            sides = [node.args[key] for key in keys]
+            typed_sides = [typed.args[key] for key in keys]
+        text = [_is_text_typed(side) for side in typed_sides]
+        if any(text) and all(t or _is_bind(s) for t, s in zip(text, sides, strict=True)):
+            for side in sides:
+                side.replace(exp.Trim(this=side.copy(), position="TRAILING"))
+
+
+def _is_bind(node: exp.Expr) -> bool:
+    return isinstance(node, (exp.Placeholder, exp.Parameter))
+
+
+def _truncating_casts(
+    expression: exp.Expr,
+    read: str | type[sqlglot.Dialect],
+    schema: Mapping[str, Mapping[str, str]] | None,
+    *,
+    decimals: bool,
+) -> None:
+    """
+    Truncate casts of fractional numbers to integers and, with `decimals`, to fewer decimals.
+
+    DuckDB rounds. SQL Server and DB2 truncate `CAST(2.7 AS INT)` to 2; DB2 also truncates
+    `CAST(1.25 AS DECIMAL(3,1))` to 1.2, where SQL Server rounds to 1.3 as DuckDB does.
+    """
+    for node, typed in _typed_pairs(expression, (exp.Cast, exp.Convert), read, schema):
+        # CAST(value AS type), TRY_CAST, and T-SQL CONVERT(type, value).
+        key = "expression" if isinstance(node, exp.Convert) else "this"
+        value, typed_value = node.args[key], typed.args[key]
+        target = node.this if isinstance(node, exp.Convert) else node.args["to"]
+        source = typed_value.type
+        if source is None or not source.is_type(*exp.DataType.REAL_TYPES):
+            continue
+        if _is_integer_typed(typed_value) or not isinstance(target, exp.DataType):
+            continue
+        if target.is_type(*exp.DataType.INTEGER_TYPES):
+            node.set(key, exp.Anonymous(this="TRUNC", expressions=[value]))
+        elif decimals and target.is_type(exp.DataType.Type.DECIMAL):
+            scale = target.expressions[1].name if len(target.expressions) > 1 else "0"
+            digits = exp.Literal.number(scale)
+            node.set(key, exp.Anonymous(this="TRUNC", expressions=[value, digits]))
+
+
 def _drop_dummy_table(expression: exp.Expr, name: str, db: str) -> None:
     """Drop `FROM <db>.<name>`, a one-row table DuckDB does not have (Oracle dual)."""
     for select in expression.find_all(exp.Select):
@@ -415,6 +714,7 @@ def _declared_type_columns(expression: exp.Expr, dialect: str) -> list[str]:
     - Oracle FLOAT -> DOUBLE (DuckDB FLOAT is 32-bit). Oracle FLOAT is a NUMBER subtype:
       read directly it is a float, but unlike BINARY_DOUBLE it does not make computed
       values floats, so the column is marked to tell the two apart.
+    - DB2 CHAR(n) -> VARCHAR: `db2.rewrite` pads the values written to it to n blanks.
     - Oracle DATE -> TIMESTAMP: an Oracle DATE has a time of day, and python-oracledb
       returns a datetime. The mark keeps DATE arithmetic (`d - d` is a number of days)
       apart from TIMESTAMP arithmetic (an interval). CAST(... AS DATE) becomes TIMESTAMP.
@@ -425,6 +725,8 @@ def _declared_type_columns(expression: exp.Expr, dialect: str) -> list[str]:
         kinds = {exp.DataType.Type.BIT}
     elif dialect == "oracle":
         kinds = {exp.DataType.Type.FLOAT, exp.DataType.Type.DATE}
+    elif dialect == "db2":
+        kinds = {exp.DataType.Type.CHAR}
     else:
         return []
     table: exp.Expr | None = None
@@ -438,7 +740,13 @@ def _declared_type_columns(expression: exp.Expr, dialect: str) -> list[str]:
             continue
         column = data_type.parent
         width = 64
-        if data_type.this == exp.DataType.Type.FLOAT:
+        if data_type.this == exp.DataType.Type.CHAR:
+            if not isinstance(column, exp.ColumnDef):
+                continue  # CAST(... AS CHAR(n)) is padded by `db2.rewrite`
+            length = data_type.expressions[0].sql() if data_type.expressions else "1"
+            data_type.replace(exp.DataType.build("VARCHAR"))
+            declared = f"CHAR({length})"
+        elif data_type.this == exp.DataType.Type.FLOAT:
             data_type.replace(exp.DataType.build("DOUBLE"))
             declared = "FLOAT"
         elif data_type.this == exp.DataType.Type.DATE:

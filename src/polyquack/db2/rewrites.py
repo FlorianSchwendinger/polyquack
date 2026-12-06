@@ -1,5 +1,7 @@
 """DB2 LUW rewrites: what DuckDB does not express the way DB2 does."""
 
+import re
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from sqlglot import exp
@@ -11,10 +13,228 @@ from polyquack.errors import TranslationError
 DECFLOAT: Final = "DECIMAL(38,10)"
 
 
-def rewrite(expression: exp.Expr) -> None:
-    """Rewrite special registers and types in place (see `_special_registers`, `_types`)."""
+# Pairs each node of the given classes with its counterpart in a type-annotated copy
+# (`translate._typed_pairs` for the statement being translated).
+type TypedPairs = Callable[[tuple[type[exp.Expr], ...]], list[tuple[exp.Expr, exp.Expr]]]
+
+
+def rewrite(
+    expression: exp.Expr,
+    typed_pairs: TypedPairs,
+    schema: Mapping[str, Mapping[str, str]] | None,
+) -> None:
+    """
+    Rewrite DB2 constructs in place, in the order the functions below need.
+
+    `schema` is table -> column -> declared type, as `Connection` reads it (CHAR(n)
+    columns are VARCHAR in DuckDB, with their declared type in a column comment).
+    """
+    _pad_char_writes(expression, schema or {})
     _special_registers(expression)
     _types(expression)
+    _datetime_functions(expression)
+    _char(expression, typed_pairs)
+    # GREATEST and LEAST are NULL when any argument is NULL (sqlglot: NULLs ignored).
+    for extreme in expression.find_all(exp.Greatest, exp.Least):
+        extreme.set("ignore_nulls", False)
+    _durations(expression, typed_pairs)
+    _add_months_keeps_date(expression, typed_pairs)
+
+
+def _datetime_functions(expression: exp.Expr) -> None:
+    """DATE(x), TIME(x) and TIMESTAMP(x) of one argument are casts."""
+    kinds = {exp.Date: "DATE", exp.Time: "TIME", exp.Timestamp: "TIMESTAMP"}
+    for node in list(expression.find_all(*kinds)):
+        arguments = [node.this, *node.expressions]
+        if len(arguments) == 1 and not node.args.get("zone"):
+            to = exp.DataType.build(kinds[type(node)])
+            node.replace(exp.Cast(this=node.this, to=to))
+
+
+_CHAR_DECLARED: Final = re.compile(r"CHAR\((\d+)\)", re.IGNORECASE)
+
+
+def _pad_char_writes(expression: exp.Expr, schema: Mapping[str, Mapping[str, str]]) -> None:
+    """
+    Pad the values INSERT and UPDATE write to CHAR(n) columns, and CAST(... AS CHAR(n)).
+
+    DB2 stores CHAR(n) blank-padded to n, and rejects a longer value unless the excess is
+    blanks. INSERT ... SELECT pads the SELECT's columns.
+    """
+    for cast in list(expression.find_all(exp.Cast)):
+        target = cast.args["to"]
+        if target.is_type(exp.DataType.Type.CHAR) and target.expressions:
+            length = int(target.expressions[0].name)
+            text = exp.Cast(this=cast.this, to=exp.DataType.build("VARCHAR"))
+            cast.replace(_rpad(text, length))
+    table = expression.find(exp.Table) if isinstance(expression, (exp.Insert, exp.Update)) else None
+    if table is None:
+        return
+    declared = next(
+        (columns for name, columns in schema.items() if name.lower() == table.name.lower()), {}
+    )
+    lengths = {
+        column.lower(): int(match.group(1))
+        for column, kind in declared.items()
+        if (match := _CHAR_DECLARED.fullmatch(kind))
+    }
+    if not lengths:
+        return
+    if isinstance(expression, exp.Update):
+        for assignment in expression.expressions:
+            if isinstance(assignment, exp.EQ) and assignment.this.name.lower() in lengths:
+                length = lengths[assignment.this.name.lower()]
+                assignment.set("expression", _char_value(assignment.expression, length))
+        return
+    target = expression.this
+    names = (
+        [column.name for column in target.expressions]
+        if isinstance(target, exp.Schema)
+        else list(declared)
+    )
+    source = expression.expression
+    if isinstance(source, exp.Values):
+        rows = [row.expressions for row in source.expressions if isinstance(row, exp.Tuple)]
+    elif isinstance(source, exp.Select):
+        rows = [source.expressions]
+    else:
+        return
+    for row in rows:
+        for name, value in zip(names, list(row), strict=False):
+            if name.lower() in lengths:
+                value.replace(_char_value(value.copy(), lengths[name.lower()]))
+
+
+def _char_value(value: exp.Expr, length: int) -> exp.Expr:
+    """`value` padded to `length`, or an error if it is longer (beyond trailing blanks)."""
+    text = exp.Cast(this=value, to=exp.DataType.build("VARCHAR"))
+    too_long = exp.GT(
+        this=exp.Length(this=exp.Trim(this=text.copy(), position="TRAILING")),
+        expression=exp.Literal.number(length),
+    )
+    error = exp.Anonymous(
+        this="ERROR",
+        expressions=[exp.Literal.string(f"Value too long for CHAR({length}) (DB2 SQLSTATE 22001)")],
+    )
+    return exp.Case(ifs=[exp.If(this=too_long, true=error)], default=_rpad(text, length))
+
+
+# Width of CHAR(x) for integers: digits and sign.
+_CHAR_WIDTH: Final = {
+    exp.DataType.Type.SMALLINT: 6,
+    exp.DataType.Type.INT: 11,
+    exp.DataType.Type.BIGINT: 20,
+}
+
+
+def _char(expression: exp.Expr, typed_pairs: TypedPairs) -> None:
+    """
+    DB2 CHAR(x): fixed-length text whose form depends on the type of x.
+
+    Integers and decimals are padded with blanks to their width (INT: 11, DECIMAL(p,s):
+    p + 2), timestamps use DB2's form `2026-01-31-10.20.30.123456`, times `10.20.30`.
+
+    Raises:
+        TranslationError: For CHAR with a second argument, or of a type it does not
+            know (such as DOUBLE, or a bind value).
+
+    """
+    calls = [
+        (node, typed)
+        for node, typed in typed_pairs((exp.Anonymous,))
+        if node.name.upper() == "CHAR"
+    ]
+    for node, typed in calls:
+        if len(node.expressions) != 1:
+            raise TranslationError("DB2 CHAR() with a second argument is not supported")
+        value, kind = node.expressions[0], typed.expressions[0].type
+        text = exp.Cast(this=value, to=exp.DataType.build("VARCHAR"))
+        if kind is None:
+            raise TranslationError("DB2 CHAR() of a value of unknown type is not supported")
+        if kind.is_type(*exp.DataType.TEXT_TYPES, exp.DataType.Type.DATE):
+            replacement: exp.Expr = text
+        elif kind.is_type(exp.DataType.Type.TIMESTAMP, exp.DataType.Type.DATETIME):
+            replacement = _strftime(value, "%Y-%m-%d-%H.%M.%S.%f")
+        elif kind.is_type(exp.DataType.Type.TIME):
+            replacement = _strftime(value, "%H.%M.%S")
+        elif kind.this in _CHAR_WIDTH:
+            replacement = _rpad(text, _CHAR_WIDTH[kind.this])
+        elif kind.is_type(exp.DataType.Type.DECIMAL) and kind.expressions:
+            replacement = _rpad(text, int(kind.expressions[0].name) + 2)
+        else:
+            raise TranslationError(f"DB2 CHAR() of {kind.sql()} is not supported")
+        node.replace(replacement)
+
+
+def _strftime(value: exp.Expr, fmt: str) -> exp.Expr:
+    timestamp = exp.Cast(this=value, to=exp.DataType.build("TIMESTAMP"))
+    return exp.Anonymous(this="STRFTIME", expressions=[timestamp, exp.Literal.string(fmt)])
+
+
+def _rpad(text: exp.Expr, width: int) -> exp.Expr:
+    return exp.Anonymous(
+        this="RPAD", expressions=[text, exp.Literal.number(width), exp.Literal.string(" ")]
+    )
+
+
+def _durations(expression: exp.Expr, typed_pairs: TypedPairs) -> None:
+    """
+    DATE - DATE and TIMESTAMP - TIMESTAMP are DB2 durations: decimal numbers.
+
+    A date duration is yyyymmdd (1 month and 6 days is 106); a timestamp duration is
+    yyyymmddhhmmss.zzzzzz. DuckDB's age() splits the difference the same way.
+    """
+    for node, typed in typed_pairs((exp.Sub,)):
+        left, right = typed.this.type, typed.expression.type
+        if left is None or right is None:
+            continue
+        both = {left.this, right.this}
+        if both == {exp.DataType.Type.DATE}:
+            parts, target = _DATE_PARTS, "DECIMAL(8,0)"
+        elif both <= {exp.DataType.Type.TIMESTAMP, exp.DataType.Type.DATETIME}:
+            parts, target = _TIMESTAMP_PARTS, "DECIMAL(20,6)"
+        else:
+            continue
+        age = exp.Anonymous(this="AGE", expressions=[node.this.copy(), node.expression.copy()])
+        total: exp.Expr | None = None
+        for part, factor in parts:
+            term = exp.Mul(
+                this=exp.Anonymous(this="DATE_PART", expressions=[exp.Literal.string(part), age]),
+                expression=exp.Literal.number(factor),
+            )
+            total = term if total is None else exp.Add(this=total, expression=term)
+        node.replace(exp.Cast(this=exp.Paren(this=total), to=exp.DataType.build(target)))
+
+
+_DATE_PARTS: Final[tuple[tuple[str, int | str], ...]] = (
+    ("year", 10000),
+    ("month", 100),
+    ("day", 1),
+)
+_TIMESTAMP_PARTS: Final[tuple[tuple[str, int | str], ...]] = (
+    ("year", 10**10),
+    ("month", 10**8),
+    ("day", 10**6),
+    ("hour", 10**4),
+    ("minute", 100),
+    ("microseconds", "0.000001"),  # DuckDB: seconds and fraction, in microseconds
+)
+
+
+def _target_columns(dml: exp.Expr) -> list[str]:
+    """Return the column names an INSERT lists (the names `AS f(a, b)` renames)."""
+    schema = dml.this
+    if isinstance(dml, exp.Insert) and isinstance(schema, exp.Schema):
+        return [column.name for column in schema.expressions]
+    return []
+
+
+def _add_months_keeps_date(expression: exp.Expr, typed_pairs: TypedPairs) -> None:
+    """ADD_MONTHS of a DATE is a DATE in DB2 (DuckDB: a TIMESTAMP)."""
+    for node, typed in typed_pairs((exp.AddMonths,)):
+        source = typed.this.type
+        if source is not None and source.this == exp.DataType.Type.DATE:
+            node.replace(exp.Cast(this=node.copy(), to=exp.DataType.build("DATE")))
 
 
 def _special_registers(expression: exp.Expr) -> None:
@@ -49,13 +269,20 @@ def _special_registers(expression: exp.Expr) -> None:
             )
 
 
+# BLOB(n) parses as VARBINARY(n), CLOB(n) and DBCLOB(n) as TEXT(n).
+_LOB_TYPES: Final = (exp.DataType.Type.VARBINARY, exp.DataType.Type.BLOB, exp.DataType.Type.TEXT)
+
+
 def _types(expression: exp.Expr) -> None:
     """
     Map DB2 types to DuckDB types with the same range.
 
     - DECIMAL / NUMERIC without precision is DECIMAL(5,0) in DB2 (DuckDB: DECIMAL(18,3)).
-    - FLOAT is DOUBLE, and FLOAT(n) is REAL for n <= 24 (DuckDB FLOAT is 32-bit).
+    - FLOAT is DOUBLE, and FLOAT(n) is REAL for n <= 24. The tokenizer reads FLOAT as
+      DOUBLE, so that REAL (sqlglot's FLOAT type) stays 4 bytes.
     - DECFLOAT is stored like Oracle NUMBER (`DECFLOAT`).
+    - BLOB(n) and CLOB(n) lose their length: DuckDB's BLOB takes none, and its
+      VARCHAR length is not enforced anyway.
     GRAPHIC, VARGRAPHIC, DBCLOB and FOR BIT DATA are mapped by the parser.
     """
     for data_type in list(expression.find_all(exp.DataType)):
@@ -64,9 +291,11 @@ def _types(expression: exp.Expr) -> None:
             data_type.replace(exp.DataType.build("DECIMAL(5,0)"))
         elif data_type.this == exp.DataType.Type.DECFLOAT:
             data_type.replace(exp.DataType.build(DECFLOAT))
-        elif data_type.this == exp.DataType.Type.FLOAT:
-            single = len(params) == 1 and params[0].isdigit() and int(params[0]) <= 24
+        elif data_type.this == exp.DataType.Type.DOUBLE and params:
+            single = params[0].isdigit() and int(params[0]) <= 24
             data_type.replace(exp.DataType.build("REAL" if single else "DOUBLE"))
+        elif data_type.this in _LOB_TYPES and params:
+            data_type.set("expressions", [])
 
 
 # The data-change tables DuckDB's RETURNING can provide, by statement: FINAL and NEW TABLE
@@ -121,10 +350,27 @@ def data_change(expression: exp.Expr) -> exp.Expr:
             "SELECT <columns> FROM FINAL TABLE (<statement>) without joins, filters, "
             "grouping, ordering or nesting"
         )
-    columns = [projection.copy() for projection in select.expressions]
-    for projection in columns:
+    # `AS f(a, b)` renames the statement's columns: map the new names back.
+    alias = table.args.get("alias")
+    renamed = {
+        new.name.lower(): old
+        for new, old in zip(
+            alias.columns if isinstance(alias, exp.TableAlias) else [],
+            _target_columns(dml),
+            strict=False,
+        )
+    }
+    columns: list[exp.Expr] = []
+    for original in select.expressions:
+        projection = original.copy()
         for column in list(projection.find_all(exp.Column)):
             column.set("table", None)
+            if column is not projection and column.name.lower() in renamed:
+                column.replace(exp.column(renamed[column.name.lower()]))
+        if isinstance(projection, exp.Column) and projection.name.lower() in renamed:
+            target = exp.column(renamed[projection.name.lower()])
+            projection = exp.alias_(target, projection.name)
+        columns.append(projection)
     rewritten: exp.Expr = dml.copy()
     rewritten.set("returning", exp.Returning(expressions=columns))
     return rewritten

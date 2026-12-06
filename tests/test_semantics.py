@@ -245,3 +245,13 @@ def test_postgres_avg_of_integers_is_exact_numeric(tmp_path: Path) -> None:
         third = conn.execute("SELECT AVG(i) FROM n WHERE i IN (1, 1, -4) OR i = 2")[0][0]
         assert third == Decimal("-0.33333333333333333333")
         assert conn.execute("SELECT AVG(i) FROM n WHERE i > 9") == [(None,)]
+
+
+def test_tsql_casts_to_integers_truncate(tmp_path: Path) -> None:
+    # Checked on Babelfish: SQL Server truncates to an integer, but rounds to a decimal.
+    with connect(tmp_path / "s.duckdb", dialect="tsql") as conn:
+        rows = conn.execute(
+            "SELECT CAST(2.7 AS INT), CAST(-2.7 AS INT), CONVERT(INT, 2.7E0), "
+            "CAST(1.25 AS DECIMAL(3,1))"
+        )
+    assert rows == [(2, -2, 2, Decimal("1.3"))]

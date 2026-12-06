@@ -1,9 +1,11 @@
 """Fixtures that start real database servers and open native connections to them.
 
 Run with: pytest -m differential
-Requires Docker (honours DOCKER_HOST) and the `differential` extra.
+Requires Docker (honours DOCKER_HOST) and the `differential` extra. Only DB2:
+pytest -m differential -k db2 (see `db2_server` to reuse a running container).
 """
 
+import os
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -76,11 +78,25 @@ def _open_tsql(port: int) -> Any:
     )
 
 
+def _open_db2(port: int) -> Any:
+    import ibm_db_dbi  # noqa: PLC0415 - optional test dependency
+
+    conn = ibm_db_dbi.connect(
+        f"DATABASE=testdb;HOSTNAME=127.0.0.1;PORT={port};PROTOCOL=TCPIP;"
+        f"UID=db2inst1;PWD={PASSWORD};CONNECTTIMEOUT=5",
+        "",
+        "",
+    )
+    conn.set_autocommit(True)
+    return conn
+
+
 OPENERS: dict[str, Callable[[int], Any]] = {
     "postgres": _open_postgres,
     "mysql": _open_mysql,
     "oracle": _open_oracle,
     "tsql": _open_tsql,
+    "db2": _open_db2,
 }
 
 
@@ -169,6 +185,51 @@ def tsql_server() -> Iterator[Server]:
         env={},
         is_ready=ready,
         startup_timeout=300,
+    ) as server:
+        yield server
+
+
+@pytest.fixture(scope="session")
+def db2_server() -> Iterator[Server]:
+    """
+    Session-wide Db2 Community container (privileged; creates its database at start).
+
+    Db2 takes minutes to start. Set POLYQUACK_DIFF_DB2_PORT to use a container that is
+    already running instead (database testdb, user db2inst1, password PASSWORD).
+    """
+    external = os.environ.get("POLYQUACK_DIFF_DB2_PORT")
+    if external:
+        yield Server(name="external", port=int(external))
+        return
+    _skip_without_docker()
+
+    def ready(port: int) -> bool:
+        try:
+            _open_db2(port).close()
+        except Exception:  # noqa: BLE001 - any failure to connect means "not ready yet"
+            return False
+        return True
+
+    with running_server(
+        image="icr.io/db2_community/db2",
+        container_port=50000,
+        env={
+            "LICENSE": "accept",
+            "DB2INSTANCE": "db2inst1",
+            "DB2INST1_PASSWORD": PASSWORD,
+            "DBNAME": "testdb",
+            "BLU": "false",
+            "ENABLE_ORACLE_COMPATIBILITY": "false",
+            "UPDATEAVAIL": "NO",
+            "TO_CREATE_SAMPLEDB": "false",
+            "REPODB": "false",
+            "IS_OSXFS": "false",
+            "PERSISTENT_HOME": "false",
+            "HADR_ENABLED": "false",
+        },
+        is_ready=ready,
+        startup_timeout=1500,
+        docker_args=["--privileged=true"],
     ) as server:
         yield server
 

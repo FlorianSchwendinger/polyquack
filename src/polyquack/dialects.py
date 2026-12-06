@@ -69,7 +69,18 @@ class OracleBindsParser(_OracleBase):  # type: ignore[misc,valid-type]
 
 
 class MySQLPlaceholdersParser(_MySQLBase):  # type: ignore[misc,valid-type]
-    """MySQL parser that also accepts the driver placeholder `%s`."""
+    """MySQL parser that also accepts the driver placeholder `%s` and REPLACE INTO."""
+
+    STATEMENT_PARSERS = {  # noqa: RUF012 - sqlglot's Parser declares this as a plain dict
+        **_MySQLBase.STATEMENT_PARSERS,
+        TokenType.REPLACE: lambda self: self._parse_replace_into(),
+    }
+
+    def _parse_replace_into(self) -> exp.Expr:
+        """REPLACE INTO t ...: an INSERT that first deletes rows with the same key."""
+        insert: exp.Expr = self._parse_insert()
+        insert.set("alternative", "REPLACE")
+        return insert
 
     def _parse_primary(self) -> exp.Expr | None:
         current = self._curr
@@ -94,9 +105,16 @@ class OracleBinds(Oracle):
     Parser = OracleBindsParser
 
 
-class MySQLPlaceholders(MySQL):
-    """MySQL dialect that also accepts the driver placeholder `%s`."""
+class MySQLPlaceholdersTokenizer(MySQL.Tokenizer):
+    """MySQL tokens, with REPLACE as a statement (sqlglot keeps it as raw command text)."""
 
+    COMMANDS = MySQL.Tokenizer.COMMANDS - {TokenType.REPLACE}
+
+
+class MySQLPlaceholders(MySQL):
+    """MySQL dialect that also accepts the driver placeholder `%s` and REPLACE INTO."""
+
+    Tokenizer = MySQLPlaceholdersTokenizer
     Parser = MySQLPlaceholdersParser
 
 

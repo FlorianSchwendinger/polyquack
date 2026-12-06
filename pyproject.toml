@@ -11,7 +11,7 @@ dependencies = ["duckdb>=2,<3", "sqlglot>=30.38,<31", "numpy>=2"]
 
 [project.optional-dependencies]
 dev = ["ruff", "mypy", "pytest"]
-differential = ["psycopg[binary]", "pymysql", "types-PyMySQL", "oracledb", "pymssql"]
+differential = ["psycopg[binary]", "pymysql", "types-PyMySQL", "oracledb", "pymssql", "ibm_db"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/polyquack"]
@@ -37,3 +37,7 @@ ignore = ["D1", "D203", "D212"]
 strict = true
 python_version = "3.12"
 files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["ibm_db", "ibm_db_dbi"]  # the DB2 driver ships no type information
+ignore_missing_imports = true
