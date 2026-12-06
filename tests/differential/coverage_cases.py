@@ -6,9 +6,6 @@ against the shared table `t` from `cases.SETUP`: (1, 'alice'), (2, 'bob'), (3, N
 
 from tests.differential.cases import Case
 
-# Known differences, by issue number in ISSUES.md.
-REASON: dict[int, str] = {}
-
 INSERT_SELECT = "INSERT INTO t (id, name) SELECT id + 10, UPPER(name) FROM t WHERE id < 3"
 
 DATE_CASES: tuple[Case, ...] = (

@@ -157,8 +157,6 @@ Known differences, with the MySQL ones low priority:
 - Oracle `BINARY_FLOAT` is stored as `DOUBLE`, so it is more precise than in Oracle.
 - MySQL `BIT(n)` columns added with `ALTER TABLE` are not limited to `n` bits.
 
-Open bugs, with examples, are listed in [ISSUES.md](ISSUES.md).
-
 ## Development
 
 ```bash
