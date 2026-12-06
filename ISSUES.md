@@ -326,7 +326,7 @@ conn.execute("SELECT 1 + 2 + 'x'")  # -> [('3x',)] (SQL Server: conversion error
 - Cause: the `+` rewrite (`translate.py:188`) only sees declared column types and string literals. Bind values have no type at translation time, and a literal on one side turns the whole chain into concatenation.
 - Fix idea: low priority. Binds could be typed from their Python values at execute time, but that makes the translation depend on the values.
 
-### 35. The current time is frozen for the whole transaction
+### 35. The current time is frozen for the whole transaction - FIXED
 
 ```python
 conn = connect(path, dialect="oracle")
@@ -337,7 +337,8 @@ conn.execute("SELECT SYSTIMESTAMP FROM dual")  # 12:32:40.899845 again (Oracle: 
 
 - Cause: polyquack always keeps a DuckDB transaction open, and DuckDB's `current_timestamp`, `localtimestamp` and `current_date` are the start time of the transaction. That matches PostgreSQL `now()`, but Oracle `SYSDATE`/`SYSTIMESTAMP`, T-SQL `GETDATE()`, MySQL `NOW()` and DB2 `CURRENT TIMESTAMP` give the time of each statement.
 - Symptom in the tests: `test_dates.py::test_oracle_current_time_functions_are_local_and_naive` fails now and then, when the fixture's transaction started in the second before the test's `before` time.
-- Fix idea: for the non-PostgreSQL dialects, replace the current-time functions with a value computed per statement (a Python function registered on the connection, or a bind value set at execute time).
+- Fixed: for Oracle, T-SQL, MySQL and DB2, `translate` replaces the current-time functions with `polyquack_now()` / `polyquack_utc_now()`, Python functions the connection registers. They return the time the connection stamps before each statement, and DuckDB calls them once per statement (no side effects), so all rows of a statement see one time. This also made T-SQL `GETDATE()` and MySQL `NOW()` naive datetimes, as pymssql and pymysql return them (they carried a time zone), and added T-SQL `GETUTCDATE()` / `SYSUTCDATETIME()`, which DuckDB lacks.
+- Left alone: DDL. A column DEFAULT keeps DuckDB's function (start of the transaction), so that the file opens without polyquack. MySQL `NOW()` still has microseconds (MySQL: whole seconds), and T-SQL `GETDATE()` is not rounded to DATETIME's 1/300 s.
 
 ---
 

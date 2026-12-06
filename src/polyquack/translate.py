@@ -144,6 +144,8 @@ def translate(
         output_types = None
         if dialect in ("oracle", "mysql"):
             output_types = _output_types(expression, read, schema)
+        if dialect in STATEMENT_TIME_DIALECTS:
+            _statement_time(expression, dialect)
         positional: exp.Expr | None = None
         occurrence_names: tuple[str, ...] = ()
         if dialect == "oracle":
@@ -315,6 +317,56 @@ def _apply_dialect_semantics(
         for add, is_text in zip(adds, text_adds, strict=True):
             if is_text or _is_string_literal(add.this) or _is_string_literal(add.expression):
                 add.replace(exp.DPipe(this=add.this, expression=add.expression))
+
+
+# DuckDB functions, registered by `Connection`, that return the local and the UTC time at
+# which the current statement started (as naive TIMESTAMPs).
+STATEMENT_NOW: Final = "polyquack_now"
+STATEMENT_UTC_NOW: Final = "polyquack_utc_now"
+
+# Dialects whose current-time functions give the time of each statement. DuckDB's give
+# the start of the transaction, as PostgreSQL's now() does, so PostgreSQL keeps them.
+STATEMENT_TIME_DIALECTS: Final = frozenset({"oracle", "tsql", "mysql", "db2"})
+
+# Current-time functions sqlglot leaves as plain calls, by dialect: local or UTC.
+_ANONYMOUS_NOW: Final = {
+    "mysql": {"NOW": STATEMENT_NOW, "SYSDATE": STATEMENT_NOW},
+    "tsql": {"GETUTCDATE": STATEMENT_UTC_NOW, "SYSUTCDATETIME": STATEMENT_UTC_NOW},
+}
+
+
+def _statement_time(expression: exp.Expr, dialect: str) -> None:
+    """
+    Give the current-time functions the time of the statement, not of the transaction.
+
+    polyquack always holds a DuckDB transaction open, and DuckDB's CURRENT_TIMESTAMP,
+    LOCALTIMESTAMP and CURRENT_DATE are the start of the transaction. Oracle SYSDATE,
+    T-SQL GETDATE(), MySQL NOW() and DB2 CURRENT TIMESTAMP are the start of the
+    statement, local and without a time zone. DDL is left alone: a column DEFAULT that
+    called a polyquack function would make the file unusable without polyquack.
+    """
+    if isinstance(expression, (exp.Create, exp.Alter)):
+        return
+    local = exp.Anonymous(this=STATEMENT_NOW)
+    utc = exp.Anonymous(this=STATEMENT_UTC_NOW)
+    anonymous = _ANONYMOUS_NOW.get(dialect, {})
+    timestamps = (exp.CurrentTimestamp, exp.Localtimestamp, exp.Systimestamp)
+    for node in list(expression.find_all(exp.Expr)):
+        replacement: exp.Expr | None = None
+        if isinstance(node, timestamps):
+            replacement = local.copy()
+        elif isinstance(node, exp.UtcTimestamp):
+            replacement = utc.copy()
+        elif isinstance(node, exp.CurrentDate):
+            replacement = exp.Cast(this=local.copy(), to=exp.DataType.build("DATE"))
+        elif isinstance(node, exp.UtcDate):
+            replacement = exp.Cast(this=utc.copy(), to=exp.DataType.build("DATE"))
+        elif isinstance(node, (exp.CurrentTime, exp.Localtime)):
+            replacement = exp.Cast(this=local.copy(), to=exp.DataType.build("TIME"))
+        elif isinstance(node, exp.Anonymous) and node.name.upper() in anonymous:
+            replacement = exp.Anonymous(this=anonymous[node.name.upper()])
+        if replacement is not None:
+            node.replace(replacement)
 
 
 def _drop_dummy_table(expression: exp.Expr, name: str, db: str) -> None:

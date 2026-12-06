@@ -1,5 +1,6 @@
 """A DuckDB database that accepts SQL in a declared dialect."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -16,6 +17,9 @@ from polyquack.translate import (
     COMMENT_PREFIX,
     ORACLE_TO_CHAR_DATE,
     ORACLE_TO_CHAR_NUMBER,
+    STATEMENT_NOW,
+    STATEMENT_TIME_DIALECTS,
+    STATEMENT_UTC_NOW,
     Control,
     TranslatedStatement,
     translate,
@@ -48,6 +52,9 @@ class Connection:
         self._conn: duckdb.DuckDBPyConnection | None = duckdb.connect(str(path))
         if self._dialect == "oracle":
             _register_oracle_functions(self._conn)
+        self._statement_start = datetime.now(UTC)
+        if self._dialect in STATEMENT_TIME_DIALECTS:
+            self._register_statement_time(self._conn)
         self._conn.execute("BEGIN")
 
     @property
@@ -147,6 +154,7 @@ class Connection:
             if self._autocommit:
                 self._explicit = True
             return QueryResult(rows=[], columns=())
+        self._statement_start = datetime.now(UTC)
         result = conn.execute(text, values)
         columns = tuple(str(column[0]) for column in result.description or ())
         returns_rows = statement.returns_rows
@@ -261,6 +269,25 @@ class Connection:
                 declared = str(comment)[len(COMMENT_PREFIX) :]
             schema.setdefault(str(table), {})[str(column)] = declared
         return schema
+
+    def _register_statement_time(self, conn: duckdb.DuckDBPyConnection) -> None:
+        """
+        Register the functions that give the time the current statement started.
+
+        `translate` puts them in place of the current-time functions (`STATEMENT_NOW`).
+        Without side effects DuckDB calls each once per statement, so every row of a
+        statement sees the same time, as in the real databases.
+        """
+        from duckdb.sqltypes import TIMESTAMP  # noqa: PLC0415 - only some dialects
+
+        def local_now() -> datetime:
+            return self._statement_start.astimezone().replace(tzinfo=None)
+
+        def utc_now() -> datetime:
+            return self._statement_start.replace(tzinfo=None)
+
+        conn.create_function(STATEMENT_NOW, local_now, [], TIMESTAMP, side_effects=False)
+        conn.create_function(STATEMENT_UTC_NOW, utc_now, [], TIMESTAMP, side_effects=False)
 
     def _open(self) -> duckdb.DuckDBPyConnection:
         if self._conn is None:

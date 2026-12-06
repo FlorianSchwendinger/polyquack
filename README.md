@@ -121,6 +121,7 @@ Storage follows the source types where DuckDB differs:
 - Oracle `ROWNUM` becomes `ROW_NUMBER() OVER ()` (in `QUALIFY` for a `WHERE` filter); `ROWNUM` combined with `OR`, or used in a grouping query over a join, raises `TranslationError`.
 - Oracle `TO_CHAR` is formatted by polyquack's DuckDB functions `polyquack_oracle_to_char_date` / `polyquack_oracle_to_char_number`, which exist only on polyquack connections: a view that uses `TO_CHAR` cannot be read by plain DuckDB.
 - Oracle `SYSDATE`, `CURRENT_DATE`, `SYSTIMESTAMP` and `CURRENT_TIMESTAMP` are local time (naive datetimes).
+- The current time is the time of each statement for Oracle, T-SQL (`GETDATE()`, `SYSDATETIME()`, `GETUTCDATE()`), MySQL (`NOW()`, `UTC_TIMESTAMP()`) and DB2 (`CURRENT TIMESTAMP`), as in those databases, also inside a transaction; every row of one statement sees the same time. PostgreSQL's `now()` is the start of the transaction, as in PostgreSQL. A column `DEFAULT` keeps DuckDB's function, which gives the start of the transaction, so that the file stays readable without polyquack.
 - Oracle `DATE` is stored as `TIMESTAMP` (an Oracle `DATE` has a time of day; python-oracledb returns `datetime`). Date arithmetic follows Oracle: `d + 1` adds a day, `d1 - d2` is a number of days.
 
 ## Compatibility

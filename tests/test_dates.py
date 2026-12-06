@@ -1,9 +1,11 @@
 """Date and time semantics per dialect."""
 
+import time
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from polyquack import Connection, connect
@@ -93,3 +95,54 @@ def test_oracle_current_time_functions_are_local_and_naive(oracle: Connection) -
     assert row[0].microsecond == 0
     assert row[1].microsecond == 0
     assert oracle.execute("SELECT SYSDATE - SYSDATE, TRUNC(SYSDATE) FROM dual")[0][0] == 0
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql"),
+    [
+        ("oracle", "SELECT SYSTIMESTAMP FROM dual"),
+        ("tsql", "SELECT SYSDATETIME()"),
+        ("mysql", "SELECT NOW(6)"),
+        ("db2", "SELECT CURRENT TIMESTAMP FROM SYSIBM.SYSDUMMY1"),
+    ],
+)
+def test_current_time_is_per_statement(tmp_path: Path, dialect: str, sql: str) -> None:
+    # One transaction (no autocommit): the real databases give each statement its time.
+    with connect(tmp_path / "now.duckdb", dialect=dialect) as conn:
+        first = conn.execute(sql)[0][0]
+        time.sleep(0.01)
+        second = conn.execute(sql)[0][0]
+    assert first.tzinfo is None
+    assert second > first
+
+
+def test_postgres_current_time_is_per_transaction(tmp_path: Path) -> None:
+    # PostgreSQL's now() is the start of the transaction, as DuckDB's is.
+    with connect(tmp_path / "now.duckdb", dialect="postgres") as conn:
+        first = conn.execute("SELECT now()")[0][0]
+        time.sleep(0.01)
+        assert conn.execute("SELECT now()")[0][0] == first
+
+
+def test_current_time_is_the_same_in_every_row(tmp_path: Path) -> None:
+    with connect(tmp_path / "now.duckdb", dialect="tsql") as conn:
+        rows = conn.execute("SELECT COUNT(DISTINCT SYSDATETIME()) FROM range(100000)")
+    assert rows == [(1,)]
+
+
+def test_utc_time_functions(tmp_path: Path) -> None:
+    with connect(tmp_path / "now.duckdb", dialect="tsql") as conn:
+        local, utc = conn.execute("SELECT SYSDATETIME(), GETUTCDATE()")[0]
+    offset = datetime.now().astimezone().utcoffset()
+    assert offset is not None
+    assert local - utc == offset
+
+
+def test_ddl_defaults_keep_duckdb_functions(tmp_path: Path) -> None:
+    # A DEFAULT that called a polyquack function would need polyquack to open the file.
+    with connect(tmp_path / "now.duckdb", dialect="tsql") as conn:
+        conn.execute("CREATE TABLE ev (id INT, created DATETIME DEFAULT GETDATE())")
+        conn.commit()
+    with duckdb.connect(str(tmp_path / "now.duckdb")) as raw:
+        raw.execute("INSERT INTO ev (id) VALUES (1)")
+        assert raw.execute("SELECT COUNT(created) FROM ev").fetchall() == [(1,)]
