@@ -191,3 +191,7 @@ The first run pulls the images and can take several minutes. Mismatches that are
 Cases live in `tests/differential/cases.py` (core) and `tests/differential/coverage_cases.py` (dates, strings, NULL handling, pagination, GROUP BY, INSERT ... SELECT). A case can run extra statements before its query with `before=`.
 
 Values are compared after normalizing numbers (`2`, `2.0` and `Decimal('2')` are equal). Cases with `exact_types=True` also compare Python types; `POLYQUACK_DIFF_EXACT=1 pytest -m differential` does that for every case.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

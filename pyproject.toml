@@ -7,6 +7,8 @@ name = "polyquack"
 version = "0.1.0"
 description = "Run SQL written in another database dialect on DuckDB, via sqlglot."
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["duckdb>=2,<3", "sqlglot>=30.38,<31", "numpy>=2"]
 
 [project.optional-dependencies]
